@@ -50,16 +50,32 @@ unsafe extern "C-unwind" fn tap_io_proc(
     if in_client_data.is_null() {
         return 0;
     }
+    // SAFETY: `SystemAudioTap` keeps this allocation alive until after Core Audio stops and
+    // destroys the IOProc. Core Audio invokes this callback serially for that IOProc, and no
+    // other thread accesses the producer. The HAL guarantees both non-null references are valid.
     let state = &mut *(in_client_data as *mut TapCallbackState);
     let abl = in_input_data.as_ref();
 
     let num_buffers = abl.mNumberBuffers as usize;
+    if num_buffers == 0 {
+        return 0;
+    }
+    // SAFETY: Core Audio's variable-size AudioBufferList contains `mNumberBuffers` entries.
     let buffers = std::slice::from_raw_parts(abl.mBuffers.as_ptr(), num_buffers);
     for buf in buffers {
         if buf.mData.is_null() || buf.mDataByteSize == 0 {
             continue;
         }
-        let float_count = (buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
+        let byte_count = buf.mDataByteSize as usize;
+        if !byte_count.is_multiple_of(std::mem::size_of::<f32>()) {
+            continue;
+        }
+        let float_count = byte_count / std::mem::size_of::<f32>();
+        if !(buf.mData as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            continue;
+        }
+        // SAFETY: The HAL supplies `mDataByteSize` readable bytes. Size divisibility and
+        // alignment were checked above, so this is a valid initialized f32 slice.
         let samples = std::slice::from_raw_parts(buf.mData as *const f32, float_count);
         let (_, remainder) = state.producer.push_partial_slice(samples);
         if !remainder.is_empty() {
@@ -71,19 +87,65 @@ unsafe extern "C-unwind" fn tap_io_proc(
     0
 }
 
+/// Owns a Core Audio process tap and its private aggregate device.
 pub struct SystemAudioTap {
     tap_id: AudioObjectID,
     aggregate_id: AudioObjectID,
     io_proc_id: AudioDeviceIOProcID,
     callback_state: *mut TapCallbackState,
+    /// Native rate of the tapped output device, in samples per second.
     pub sample_rate: f64,
+    /// Count of samples the real-time ring buffer could not accept.
     pub dropped_samples: Arc<AtomicU64>,
+}
+
+struct TapResources {
+    tap_id: Option<AudioObjectID>,
+    aggregate_id: Option<AudioObjectID>,
+    io_proc_id: Option<AudioDeviceIOProcID>,
+    callback_state: *mut TapCallbackState,
+    started: bool,
+}
+
+impl Drop for TapResources {
+    fn drop(&mut self) {
+        // SAFETY: Each ID and pointer is recorded only after its successful creation. The
+        // IOProc is stopped and destroyed before its callback state is reclaimed, preserving
+        // the Core Audio teardown order required by this HAL integration.
+        unsafe {
+            if self.started {
+                if let (Some(aggregate_id), Some(io_proc_id)) = (self.aggregate_id, self.io_proc_id)
+                {
+                    AudioDeviceStop(aggregate_id, io_proc_id);
+                }
+            }
+            if let (Some(aggregate_id), Some(io_proc_id)) = (self.aggregate_id, self.io_proc_id) {
+                AudioDeviceDestroyIOProcID(aggregate_id, io_proc_id);
+            }
+            if let Some(aggregate_id) = self.aggregate_id {
+                AudioHardwareDestroyAggregateDevice(aggregate_id);
+            }
+            if let Some(tap_id) = self.tap_id {
+                AudioHardwareDestroyProcessTap(tap_id);
+            }
+            if !self.callback_state.is_null() {
+                drop(Box::from_raw(self.callback_state));
+            }
+        }
+    }
 }
 
 impl SystemAudioTap {
     /// Creates an unmuted global Core Audio Process Tap (macOS 14.2+) bound to a private
     /// `AudioAggregateDevice` so outbound headphone/Bluetooth audio is captured pre-codec.
+    /// Creates and starts a system audio tap that writes into `producer`.
+    ///
+    /// # Errors
+    /// Returns an error when Core Audio cannot create or start any tap resource.
     pub fn start(producer: Producer<f32>) -> Result<Self> {
+        // SAFETY: Objective-C objects are retained for all messages and Core Audio output
+        // pointers refer to initialized local storage. `TapResources` owns each successful
+        // HAL allocation until it is transferred to `SystemAudioTap` or cleaned on error.
         unsafe {
             eprintln!("[TRACE] Creating Core Audio tap description");
             let empty_excludes = NSArray::<NSNumber>::new();
@@ -100,6 +162,13 @@ impl SystemAudioTap {
             if status != 0 {
                 bail!("AudioHardwareCreateProcessTap failed with OSStatus {status}");
             }
+            let mut resources = TapResources {
+                tap_id: Some(tap_id),
+                aggregate_id: None,
+                io_proc_id: None,
+                callback_state: ptr::null_mut(),
+                started: false,
+            };
             eprintln!("[TRACE] Core Audio process tap created (id {tap_id})");
 
             eprintln!("[TRACE] Querying default output device");
@@ -135,15 +204,17 @@ impl SystemAudioTap {
             let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
             let val_refs: Vec<&objc2::runtime::AnyObject> = vals.iter().map(|v| &**v).collect();
             let dict = NSDictionary::from_slices(&key_refs, &val_refs);
+            // SAFETY: `CFDictionary` and `NSDictionary` share the toll-free bridged runtime
+            // representation. The retained `dict` outlives the Core Audio creation call.
             let cf_dict: &CFDictionary = std::mem::transmute(&*dict);
 
             let mut aggregate_id: AudioObjectID = 0;
             let status =
                 AudioHardwareCreateAggregateDevice(cf_dict, NonNull::from(&mut aggregate_id));
             if status != 0 {
-                AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioHardwareCreateAggregateDevice failed with OSStatus {status}");
             }
+            resources.aggregate_id = Some(aggregate_id);
             eprintln!("[TRACE] Core Audio aggregate device created (id {aggregate_id})");
 
             let dropped_samples = Arc::new(AtomicU64::new(0));
@@ -151,6 +222,7 @@ impl SystemAudioTap {
                 producer,
                 dropped_samples: Arc::clone(&dropped_samples),
             }));
+            resources.callback_state = callback_state;
 
             let mut io_proc_id: AudioDeviceIOProcID = None;
             let status = AudioDeviceCreateIOProcID(
@@ -160,23 +232,22 @@ impl SystemAudioTap {
                 NonNull::from(&mut io_proc_id),
             );
             if status != 0 {
-                let _ = Box::from_raw(callback_state);
-                AudioHardwareDestroyAggregateDevice(aggregate_id);
-                AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioDeviceCreateIOProcID failed with OSStatus {status}");
             }
+            resources.io_proc_id = Some(io_proc_id);
             eprintln!("[TRACE] Core Audio IO proc created");
 
             let status = AudioDeviceStart(aggregate_id, io_proc_id);
             if status != 0 {
-                AudioDeviceDestroyIOProcID(aggregate_id, io_proc_id);
-                let _ = Box::from_raw(callback_state);
-                AudioHardwareDestroyAggregateDevice(aggregate_id);
-                AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioDeviceStart failed with OSStatus {status}");
             }
+            resources.started = true;
             eprintln!("[TRACE] Core Audio aggregate device started");
 
+            resources.tap_id = None;
+            resources.aggregate_id = None;
+            resources.io_proc_id = None;
+            resources.callback_state = ptr::null_mut();
             Ok(Self {
                 tap_id,
                 aggregate_id,
@@ -192,6 +263,8 @@ impl SystemAudioTap {
 impl Drop for SystemAudioTap {
     fn drop(&mut self) {
         // Core Audio HAL requires strict teardown ordering: Stop -> DestroyIOProc -> DestroyAgg -> DestroyTap
+        // SAFETY: These IDs were returned by successful creation calls and are owned by this
+        // value. The callback state remains alive until the IOProc and aggregate are destroyed.
         unsafe {
             AudioDeviceStop(self.aggregate_id, self.io_proc_id);
             AudioDeviceDestroyIOProcID(self.aggregate_id, self.io_proc_id);
@@ -204,6 +277,10 @@ impl Drop for SystemAudioTap {
     }
 }
 
+/// Reads the current system output device identifier from Core Audio.
+///
+/// # Safety
+/// Must run on a thread where Core Audio property queries are permitted.
 unsafe fn get_default_output_device() -> Result<AudioObjectID> {
     let addr = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -212,6 +289,8 @@ unsafe fn get_default_output_device() -> Result<AudioObjectID> {
     };
     let mut device_id: AudioObjectID = 0;
     let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+    // SAFETY: The address and size pointers refer to live local values, and the output pointer
+    // targets a writable AudioObjectID with the exact size provided to Core Audio.
     let status = AudioObjectGetPropertyData(
         kAudioObjectSystemObject as u32,
         NonNull::from(&addr),
@@ -226,6 +305,10 @@ unsafe fn get_default_output_device() -> Result<AudioObjectID> {
     Ok(device_id)
 }
 
+/// Reads an output device UID and takes ownership of Core Audio's returned CFString.
+///
+/// # Safety
+/// The device ID must refer to a live Core Audio device.
 unsafe fn get_device_uid(device_id: AudioObjectID) -> Result<Retained<NSString>> {
     let addr = AudioObjectPropertyAddress {
         mSelector: kAudioDevicePropertyDeviceUID,
@@ -234,6 +317,8 @@ unsafe fn get_device_uid(device_id: AudioObjectID) -> Result<Retained<NSString>>
     };
     let mut uid_cf: *const CFString = ptr::null();
     let mut size = std::mem::size_of::<*const CFString>() as u32;
+    // SAFETY: The property address and size are valid locals, and `uid_cf` is writable storage
+    // large enough for the returned CFString reference.
     let status = AudioObjectGetPropertyData(
         device_id,
         NonNull::from(&addr),
@@ -245,10 +330,17 @@ unsafe fn get_device_uid(device_id: AudioObjectID) -> Result<Retained<NSString>>
     if status != 0 || uid_cf.is_null() {
         bail!("Failed to query output device UID: OSStatus {status}");
     }
-    let ns_str: Retained<NSString> = Retained::from_raw(uid_cf as *mut NSString).unwrap();
+    // SAFETY: Core Audio returns a retained CFString for this property. NSString is toll-free
+    // bridged with CFString, so `from_raw` transfers that +1 ownership into `Retained`.
+    let ns_str: Retained<NSString> = Retained::from_raw(uid_cf as *mut NSString)
+        .ok_or_else(|| anyhow::anyhow!("Core Audio returned a null output device UID"))?;
     Ok(ns_str)
 }
 
+/// Reads a device's nominal sample rate.
+///
+/// # Safety
+/// The device ID must refer to a live Core Audio device.
 unsafe fn get_device_sample_rate(device_id: AudioObjectID) -> Result<f64> {
     let addr = AudioObjectPropertyAddress {
         mSelector: kAudioDevicePropertyNominalSampleRate,
@@ -257,6 +349,8 @@ unsafe fn get_device_sample_rate(device_id: AudioObjectID) -> Result<f64> {
     };
     let mut rate: f64 = 48_000.0;
     let mut size = std::mem::size_of::<f64>() as u32;
+    // SAFETY: The property address and size are valid locals, and `rate` is writable storage
+    // with the exact size supplied to Core Audio.
     let status = AudioObjectGetPropertyData(
         device_id,
         NonNull::from(&addr),

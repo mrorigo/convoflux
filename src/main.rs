@@ -191,7 +191,9 @@ fn main() -> Result<()> {
     drop(sys_tap);
 
     for handle in worker_handles {
-        handle.join().expect("capture thread panicked")?;
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("Capture thread panicked"))??;
     }
 
     actor.shutdown()?;

@@ -8,8 +8,10 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
+/// Whistle’s required mono PCM sample rate.
 pub const SAMPLE_RATE: usize = 16_000;
 
+/// Identifies the audio channel that produced a transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum SpeakerSource {
@@ -26,56 +28,82 @@ impl std::fmt::Display for SpeakerSource {
     }
 }
 
+/// A recognized word with utterance-relative and session-relative timing.
 #[derive(Debug, Clone, Serialize)]
 pub struct WordTiming {
+    /// Recognized word, including punctuation when supplied by Whistle.
     pub word: String,
-    /// Relative start offset inside the utterance (seconds)
+    /// Start offset inside the utterance, in seconds.
     pub rel_start_sec: f64,
-    /// Relative end offset inside the utterance (seconds)
+    /// End offset inside the utterance, in seconds.
     pub rel_end_sec: f64,
-    /// Session-anchored start timestamp (seconds since recording start)
+    /// Start time relative to the beginning of the recording, in seconds.
     pub session_start_sec: f64,
-    /// Session-anchored end timestamp (seconds since recording start)
+    /// End time relative to the beginning of the recording, in seconds.
     pub session_end_sec: f64,
 }
 
+/// A finalized utterance written to the session JSONL transcript.
 #[derive(Debug, Clone, Serialize)]
 pub struct TranscriptRecord {
+    /// UTC wall-clock time when this record was finalized.
     pub wall_clock_utc: DateTime<Utc>,
+    /// Audio channel that produced this utterance.
     pub source: SpeakerSource,
+    /// Language code reported by Whistle.
     pub language: String,
+    /// Utterance start time relative to the session start, in seconds.
     pub session_start_sec: f64,
+    /// Utterance end time relative to the session start, in seconds.
     pub session_end_sec: f64,
+    /// Final recognized utterance text.
     pub text: String,
+    /// Word-level timing data; empty if the engine returned no word timestamps.
     pub words: Vec<WordTiming>,
 }
 
+/// Commands serialized by the single Whistle inference actor.
 pub enum TranscriberCmd {
     /// Start an incremental streaming session for an active utterance.
     StreamStart {
+        /// Unique ID used to associate subsequent chunks with this utterance.
         utterance_id: u64,
+        /// Audio channel producing the utterance.
         source: SpeakerSource,
+        /// Utterance start offset from the session epoch, in seconds.
         session_start_sec: f64,
+        /// Receives whether the streaming slot was granted.
         response: Sender<bool>,
     },
     /// Push 16 kHz mono PCM samples to the active Whistle stream for incremental commits.
     StreamPush {
+        /// ID supplied in the corresponding `StreamStart` command.
         utterance_id: u64,
+        /// 16 kHz mono floating-point PCM samples.
         pcm: Vec<f32>,
     },
     /// End the active utterance: flushes Whistle stream tail and computes word-level timestamps.
     StreamFinish {
+        /// ID supplied in the corresponding `StreamStart` command.
         utterance_id: u64,
+        /// Audio channel producing the utterance.
         source: SpeakerSource,
+        /// Utterance start offset from the session epoch, in seconds.
         session_start_sec: f64,
+        /// Utterance end offset from the session epoch, in seconds.
         session_end_sec: f64,
+        /// Full 16 kHz mono utterance, used for word-timestamp finalization.
         full_pcm: Vec<f32>,
     },
     /// Fallback batch transcription if the streaming slot was busy due to simultaneous crosstalk.
     BatchTranscribe {
+        /// Audio channel producing the utterance.
         source: SpeakerSource,
+        /// Utterance start offset from the session epoch, in seconds.
         session_start_sec: f64,
+        /// Utterance end offset from the session epoch, in seconds.
         session_end_sec: f64,
+        /// Full 16 kHz mono utterance to transcribe.
         full_pcm: Vec<f32>,
     },
     Shutdown,
@@ -86,12 +114,17 @@ pub enum TranscriberCmd {
 /// INVARIANT: `cactus-rs` enforces a single Whistle model instance per process sharing one
 /// engine lock. Funneling both `[LOCAL]` and `[REMOTE]` pipelines through this actor prevents
 /// `Error::EngineBusy` and guarantees deterministic ordering of incremental commits and JSONL logs.
+/// Owns the Whistle engine thread and accepts serialized transcription commands.
 pub struct WhistleActor {
     tx: Sender<TranscriberCmd>,
     handle: Option<JoinHandle<Result<()>>>,
 }
 
 impl WhistleActor {
+    /// Loads the model and starts the inference actor.
+    ///
+    /// # Errors
+    /// Returns an error if model loading, engine construction, file opening, or thread creation fails.
     pub fn spawn(
         weights_path: Option<&Path>,
         jsonl_path: &Path,
@@ -134,14 +167,21 @@ impl WhistleActor {
         })
     }
 
+    /// Returns a sender for capture and transcription commands.
     pub fn sender(&self) -> Sender<TranscriberCmd> {
         self.tx.clone()
     }
 
+    /// Stops the actor after processing commands already queued.
+    ///
+    /// # Errors
+    /// Returns an error if the actor thread panics or transcript output cannot be flushed.
     pub fn shutdown(mut self) -> Result<()> {
         let _ = self.tx.send(TranscriberCmd::Shutdown);
         if let Some(handle) = self.handle.take() {
-            handle.join().expect("whistle-inference-actor panicked")?;
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Whistle actor thread panicked"))??;
         }
         Ok(())
     }

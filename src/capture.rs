@@ -25,20 +25,33 @@ const HANGOVER_FRAMES: usize = 14;
 
 static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Configuration for one audio capture and transcription pipeline.
 pub struct StreamPipelineConfig {
+    /// Origin channel for archived and transcribed samples.
     pub source: SpeakerSource,
+    /// Input sample rate in samples per second.
     pub in_rate: usize,
+    /// Number of interleaved input channels.
     pub channels: usize,
+    /// RMS threshold used to classify a frame as speech.
     pub vad_rms_threshold: f32,
+    /// Destination for the mono 16 kHz WAV archive.
     pub wav_path: PathBuf,
+    /// Monotonic time corresponding to the start of the session.
     pub session_epoch: Instant,
+    /// Channel used to enqueue transcription work for the shared actor.
     pub tx: Sender<TranscriberCmd>,
+    /// Set to false to request graceful pipeline shutdown.
     pub running: Arc<AtomicBool>,
 }
 
 /// Consumes raw interleaved float32 samples from an SPSC ring buffer, downmixes to mono,
 /// resamples to 16 kHz via Sinc interpolation, archives lossless 16-bit PCM WAV to disk,
 /// and drives incremental streaming + word-timestamped finalization on `WhistleActor`.
+/// Captures, archives, and transcribes audio from one ring-buffer consumer.
+///
+/// # Errors
+/// Returns an error if audio resampling or WAV output fails.
 pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConfig) -> Result<()> {
     let spec = WavSpec {
         channels: 1,
@@ -100,7 +113,9 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         } else {
             let out = resampler.process(&[&mono_accum], None)?;
             mono_accum.clear();
-            out.into_iter().next().unwrap()
+            out.into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Resampler returned no output channel"))?
         };
 
         // Persist continuous 16 kHz mono WAV archive
