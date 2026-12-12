@@ -185,7 +185,6 @@ name = "bt-whistle-scribe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cactus-rs",
  "chrono",
  "clap",
  "cpal",
@@ -202,6 +201,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "whistle-scribe-core",
 ]
 
 [[package]]
@@ -1619,6 +1619,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "whistle-scribe-core"
+version = "0.1.0"
+dependencies = [
+ "cactus-rs",
+ "chrono",
+ "rubato",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

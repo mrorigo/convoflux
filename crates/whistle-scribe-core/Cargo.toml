@@ -1,0 +1,16 @@
+[package]
+name = "whistle-scribe-core"
+version = "0.1.0"
+edition = "2021"
+description = "Capture-independent local audio transcription with Whistle"
+readme = "README.md"
+keywords = ["audio", "transcription", "speech-recognition", "local"]
+categories = ["multimedia::audio"]
+
+[dependencies]
+cactus-rs = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+rubato = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+tracing = "0.1"
+thiserror = "2.0"

@@ -1,4 +1,3 @@
-use crate::transcriber::{SpeakerSource, TranscriberCmd, SAMPLE_RATE};
 use anyhow::{ensure, Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rtrb::Consumer;
@@ -8,22 +7,18 @@ use rubato::{
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use whistle_scribe_core::{
+    TranscriptionClient, UtteranceStream, MAX_UTTERANCE_SECONDS, SAMPLE_RATE,
+};
 
-/// Whistle supports single-pass clips up to 30 seconds.
-const MAX_UTTERANCE_SAMPLES: usize = SAMPLE_RATE * 30;
-/// Push incremental streaming chunks every ~240 ms (3,840 samples @ 16 kHz) for low-latency commits.
-const STREAM_PUSH_SAMPLES: usize = (SAMPLE_RATE * 240) / 1000;
 /// Minimum speech duration (250 ms) to filter transient clicks/pops.
-const MIN_UTTERANCE_SAMPLES: usize = SAMPLE_RATE / 4;
+const MIN_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 /// Hangover silence window: 14 * 30 ms = 420 ms pause triggers utterance finalization.
 const HANGOVER_FRAMES: usize = 14;
-
-static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for one audio capture and transcription pipeline.
 ///
@@ -40,8 +35,8 @@ static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// let worker = std::thread::spawn(move || run_capture_pipeline(consumer, config));
 /// ```
 pub struct StreamPipelineConfig {
-    /// Origin channel for archived and transcribed samples.
-    pub source: SpeakerSource,
+    /// Identifier included in transcription events.
+    pub track_id: String,
     /// Input sample rate in samples per second.
     pub in_rate: usize,
     /// Number of interleaved input channels.
@@ -52,15 +47,15 @@ pub struct StreamPipelineConfig {
     pub wav_path: PathBuf,
     /// Monotonic time corresponding to the start of the session.
     pub session_epoch: Instant,
-    /// Channel used to enqueue transcription work for the shared actor.
-    pub tx: Sender<TranscriberCmd>,
+    /// Handle for submitting utterance audio to the shared inference session.
+    pub transcriber: TranscriptionClient,
     /// Set to false to request graceful pipeline shutdown.
     pub running: Arc<AtomicBool>,
 }
 
 /// Consumes raw interleaved float32 samples from an SPSC ring buffer, downmixes to mono,
 /// resamples to 16 kHz via Sinc interpolation, archives lossless 16-bit PCM WAV to disk,
-/// and drives incremental streaming + word-timestamped finalization on `WhistleActor`.
+/// and submits timestamped utterances through the public transcription session.
 /// Captures, archives, and transcribes audio from one ring-buffer consumer.
 ///
 /// Complete frames are processed until shutdown is requested and the remaining complete
@@ -89,7 +84,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
     );
     let spec = WavSpec {
         channels: 1,
-        sample_rate: SAMPLE_RATE as u32,
+        sample_rate: SAMPLE_RATE,
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
@@ -108,15 +103,11 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
     let chunk_samples = chunk_frames
         .checked_mul(cfg.channels)
         .context("Input frame size overflowed while computing channel samples")?;
-    let mut resampler = build_resampler(cfg.in_rate, SAMPLE_RATE, chunk_frames)?;
+    let mut resampler = build_resampler(cfg.in_rate, SAMPLE_RATE as usize, chunk_frames)?;
 
     let mut mono_accum = Vec::with_capacity(chunk_frames * 2);
-    let mut utterance_buf: Vec<f32> = Vec::with_capacity(MAX_UTTERANCE_SAMPLES);
-    let mut stream_pending_buf: Vec<f32> = Vec::with_capacity(STREAM_PUSH_SAMPLES * 2);
-    let mut streaming_utterance = false;
-
-    let mut active_utterance_id: Option<u64> = None;
-    let mut utterance_start_sec: f64 = 0.0;
+    let mut active_utterance: Option<UtteranceStream> = None;
+    let mut utterance_samples = 0usize;
     let mut silence_frames: usize = 0;
     let mut zero_chunks: usize = 0;
 
@@ -143,7 +134,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         // Detect silent macOS TCC denial (Process Tap returns exact 0.0f32 when permission is missing)
         if mono_accum.iter().all(|&s| s == 0.0) {
             zero_chunks += 1;
-            if cfg.source == SpeakerSource::Remote && zero_chunks == 100 {
+            if cfg.track_id == "remote" && zero_chunks == 100 {
                 tracing::warn!(channel = "REMOTE", duration_seconds = 3.0, "Process Tap delivered only zero-valued samples; check Screen & System Audio Recording permission");
             }
         } else {
@@ -151,7 +142,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         }
 
         // Resample to 16 kHz mono
-        let resampled = if cfg.in_rate == SAMPLE_RATE {
+        let resampled = if cfg.in_rate == SAMPLE_RATE as usize {
             std::mem::take(&mut mono_accum)
         } else {
             let out = resampler.process(&[&mono_accum], None)?;
@@ -171,74 +162,43 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         let rms = (resampled.iter().map(|s| s * s).sum::<f32>() / resampled.len() as f32).sqrt();
         if rms >= cfg.vad_rms_threshold {
             silence_frames = 0;
-            if active_utterance_id.is_none() {
-                let id = NEXT_UTTERANCE_ID.fetch_add(1, Ordering::Relaxed);
-                active_utterance_id = Some(id);
-                utterance_start_sec = cfg.session_epoch.elapsed().as_secs_f64();
-                let (response_tx, response_rx) = mpsc::channel();
-                cfg.tx
-                    .send(TranscriberCmd::StreamStart {
-                        utterance_id: id,
-                        source: cfg.source,
-                        session_start_sec: utterance_start_sec,
-                        response: response_tx,
-                    })
-                    .context("Transcription actor disconnected before stream start")?;
-                streaming_utterance = response_rx
-                    .recv()
-                    .context("Transcription actor dropped the stream-start response")?;
+            if active_utterance.is_none() {
+                let utterance_start_sec = cfg.session_epoch.elapsed().as_secs_f64();
+                active_utterance = Some(
+                    cfg.transcriber
+                        .begin_utterance(cfg.track_id.clone(), utterance_start_sec)?,
+                );
             }
-            utterance_buf.extend_from_slice(&resampled);
-            if streaming_utterance {
-                stream_pending_buf.extend_from_slice(&resampled);
+            if let Some(utterance) = active_utterance.as_mut() {
+                utterance.push_pcm_16khz_mono(&resampled)?;
             }
-        } else if active_utterance_id.is_some() {
+            utterance_samples += resampled.len();
+        } else if active_utterance.is_some() {
             silence_frames += 1;
-            utterance_buf.extend_from_slice(&resampled);
-            if streaming_utterance {
-                stream_pending_buf.extend_from_slice(&resampled);
+            if let Some(utterance) = active_utterance.as_mut() {
+                utterance.push_pcm_16khz_mono(&resampled)?;
             }
         }
-
-        // Push incremental ~240 ms chunks to Whistle stream for real-time commits
-        if let Some(id) = active_utterance_id.filter(|_| streaming_utterance) {
-            if stream_pending_buf.len() >= STREAM_PUSH_SAMPLES {
-                let chunk: Vec<f32> = stream_pending_buf.drain(..STREAM_PUSH_SAMPLES).collect();
-                cfg.tx
-                    .send(TranscriberCmd::StreamPush {
-                        utterance_id: id,
-                        pcm: chunk,
-                    })
-                    .context("Transcription actor disconnected while pushing audio")?;
-            }
-        }
-
-        let hit_pause = active_utterance_id.is_some() && silence_frames >= HANGOVER_FRAMES;
-        let hit_cap = utterance_buf.len() >= MAX_UTTERANCE_SAMPLES;
+        let hit_pause = active_utterance.is_some() && silence_frames >= HANGOVER_FRAMES;
+        let hit_cap = utterance_samples >= MAX_UTTERANCE_SECONDS as usize * SAMPLE_RATE as usize;
 
         if hit_pause || hit_cap {
             flush_utterance(
                 &cfg,
-                &mut active_utterance_id,
-                utterance_start_sec,
-                &mut utterance_buf,
-                &mut stream_pending_buf,
+                &mut active_utterance,
+                &mut utterance_samples,
                 &mut silence_frames,
-                &mut streaming_utterance,
             )?;
         }
     }
 
     // Flush any trailing utterance on shutdown
-    if active_utterance_id.is_some() {
+    if active_utterance.is_some() {
         flush_utterance(
             &cfg,
-            &mut active_utterance_id,
-            utterance_start_sec,
-            &mut utterance_buf,
-            &mut stream_pending_buf,
+            &mut active_utterance,
+            &mut utterance_samples,
             &mut silence_frames,
-            &mut streaming_utterance,
         )?;
     }
 
@@ -248,50 +208,18 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
 
 fn flush_utterance(
     cfg: &StreamPipelineConfig,
-    active_utterance_id: &mut Option<u64>,
-    utterance_start_sec: f64,
-    utterance_buf: &mut Vec<f32>,
-    stream_pending_buf: &mut Vec<f32>,
+    active_utterance: &mut Option<UtteranceStream>,
+    utterance_samples: &mut usize,
     silence_frames: &mut usize,
-    streaming_utterance: &mut bool,
 ) -> Result<()> {
-    if let Some(id) = active_utterance_id.take() {
+    if let Some(utterance) = active_utterance.take() {
         let end_sec = cfg.session_epoch.elapsed().as_secs_f64();
-        let full_pcm = std::mem::take(utterance_buf);
-        // Send the final short tail before the finish marker.
-        if *streaming_utterance && !stream_pending_buf.is_empty() {
-            cfg.tx
-                .send(TranscriberCmd::StreamPush {
-                    utterance_id: id,
-                    pcm: std::mem::take(stream_pending_buf),
-                })
-                .context("Transcription actor disconnected while flushing audio")?;
-        }
         *silence_frames = 0;
 
-        if full_pcm.len() >= MIN_UTTERANCE_SAMPLES {
-            let cmd = if *streaming_utterance {
-                TranscriberCmd::StreamFinish {
-                    utterance_id: id,
-                    source: cfg.source,
-                    session_start_sec: utterance_start_sec,
-                    session_end_sec: end_sec,
-                    full_pcm,
-                }
-            } else {
-                TranscriberCmd::BatchTranscribe {
-                    source: cfg.source,
-                    session_start_sec: utterance_start_sec,
-                    session_end_sec: end_sec,
-                    full_pcm,
-                }
-            };
-            cfg.tx
-                .send(cmd)
-                .context("Transcription actor disconnected while finalizing audio")?;
+        if *utterance_samples >= MIN_UTTERANCE_SAMPLES {
+            utterance.finish(end_sec)?;
         }
-        stream_pending_buf.clear();
-        *streaming_utterance = false;
+        *utterance_samples = 0;
     }
     Ok(())
 }

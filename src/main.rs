@@ -1,22 +1,23 @@
 mod capture;
 mod tap;
-mod transcriber;
 
 use anyhow::{Context, Result};
-use cactus_rs::whistle::Language;
 use capture::{run_capture_pipeline, StreamPipelineConfig};
-use chrono::Utc;
 use clap::Parser;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::RingBuffer;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 use tap::SystemAudioTap;
-use transcriber::{SpeakerSource, WhistleActor};
+use whistle_scribe_core::{
+    Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent,
+    TranscriptionSession,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,19 +62,27 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     tracing::debug!("Starting Whistle actor and loading model weights");
 
-    let session_stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let session_stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let session_dir = cli.out_dir.join(format!("session_{session_stamp}"));
     fs::create_dir_all(&session_dir)?;
 
     let jsonl_path = session_dir.join("transcript.jsonl");
-    let actor = WhistleActor::spawn(
-        cli.weights.as_deref(),
-        &jsonl_path,
-        cli.show_partials,
-        cli.lang,
-    )?;
-    tracing::debug!("Whistle actor ready");
-    let tx = actor.sender();
+    let transcript_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&jsonl_path)?;
+    let mut transcript_writer = BufWriter::new(transcript_file);
+    let model_source = match cli.weights {
+        Some(path) => ModelSource::Local(path),
+        None => ModelSource::DownloadIfMissing,
+    };
+    let mut config = SessionConfig::builder().model_source(model_source);
+    if let Some(language) = cli.lang {
+        config = config.language(language);
+    }
+    let mut session = TranscriptionSession::start(config.build()?)?;
+    tracing::debug!("Whistle session ready");
+    let tx = session.client();
 
     let running = Arc::new(AtomicBool::new(true));
     let ctrlc_flag = Arc::clone(&running);
@@ -117,13 +126,13 @@ fn main() -> Result<()> {
         );
 
         let remote_cfg = StreamPipelineConfig {
-            source: SpeakerSource::Remote,
+            track_id: "remote".into(),
             in_rate: tap_rate,
             channels: 2,
             vad_rms_threshold: cli.vad_threshold,
             wav_path: session_dir.join("remote_tap.wav"),
             session_epoch,
-            tx: tx.clone(),
+            transcriber: tx.clone(),
             running: Arc::clone(&running),
         };
         worker_handles.push(
@@ -170,13 +179,13 @@ fn main() -> Result<()> {
     tracing::debug!("Microphone input stream started");
 
     let local_cfg = StreamPipelineConfig {
-        source: SpeakerSource::Local,
+        track_id: "local".into(),
         in_rate: mic_rate,
         channels: mic_channels,
         vad_rms_threshold: cli.vad_threshold,
         wav_path: session_dir.join("local_mic.wav"),
         session_epoch,
-        tx,
+        transcriber: tx,
         running: Arc::clone(&running),
     };
     worker_handles.push(
@@ -191,7 +200,9 @@ fn main() -> Result<()> {
     );
 
     while running.load(Ordering::SeqCst) {
-        thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(event) = session.recv_event_timeout(std::time::Duration::from_millis(100))? {
+            handle_event(event, cli.show_partials, &mut transcript_writer)?;
+        }
     }
 
     println!(
@@ -201,15 +212,120 @@ fn main() -> Result<()> {
     drop(mic_stream);
     drop(sys_tap);
 
+    while worker_handles.iter().any(|handle| !handle.is_finished()) {
+        if let Some(event) = session.recv_event_timeout(std::time::Duration::from_millis(50))? {
+            handle_event(event, cli.show_partials, &mut transcript_writer)?;
+        }
+    }
     let workers_result = worker_handles.into_iter().try_for_each(|handle| {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("Capture thread panicked"))?
     });
-    actor.shutdown()?;
+    session.shutdown()?;
+    while let Some(event) = session.try_recv_event()? {
+        handle_event(event, cli.show_partials, &mut transcript_writer)?;
+    }
+    transcript_writer.flush()?;
     workers_result?;
     println!("[DONE] Session archived in '{}'.", session_dir.display());
     Ok(())
+}
+
+fn handle_event(
+    event: TranscriptionEvent,
+    show_partials: bool,
+    transcript_writer: &mut BufWriter<File>,
+) -> Result<()> {
+    match event {
+        TranscriptionEvent::Committed {
+            track_id,
+            media_start_seconds,
+            text,
+        } => println!(
+            "[{media_start_seconds:07.2}s] [{}] [COMMIT] {text}",
+            track_id.to_uppercase()
+        ),
+        TranscriptionEvent::Partial {
+            track_id,
+            media_start_seconds,
+            text,
+        } if show_partials => tracing::debug!(
+            track_id,
+            media_start_seconds,
+            partial = %text,
+            "Unfinalized transcription partial"
+        ),
+        TranscriptionEvent::Partial { .. } => {}
+        TranscriptionEvent::Final(record) => {
+            let track_label = record.track_id.to_uppercase();
+            let word_spans: Vec<String> = record
+                .words
+                .iter()
+                .map(|word| format!("{}@{:.2}s", word.word.trim(), word.media_start_seconds))
+                .collect();
+            println!(
+                "[{:.2}s..{:.2}s] [{}] ({}) {}\n    words: [{}]",
+                record.media_start_seconds,
+                record.media_end_seconds,
+                track_label,
+                record.language,
+                record.text,
+                word_spans.join(" ")
+            );
+            serde_json::to_writer(&mut *transcript_writer, &CliTranscriptRecord::from(record))?;
+            transcript_writer.write_all(b"\n")?;
+            transcript_writer.flush()?;
+        }
+        TranscriptionEvent::Error { track_id, message } => {
+            tracing::warn!(track_id, error = %message, "Utterance transcription failed");
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CliTranscriptRecord {
+    wall_clock_utc: chrono::DateTime<chrono::Utc>,
+    source: String,
+    language: String,
+    session_start_sec: f64,
+    session_end_sec: f64,
+    text: String,
+    words: Vec<CliWordTiming>,
+}
+
+#[derive(serde::Serialize)]
+struct CliWordTiming {
+    word: String,
+    rel_start_sec: f64,
+    rel_end_sec: f64,
+    session_start_sec: f64,
+    session_end_sec: f64,
+}
+
+impl From<TranscriptRecord> for CliTranscriptRecord {
+    fn from(record: TranscriptRecord) -> Self {
+        Self {
+            wall_clock_utc: record.completed_at_utc,
+            source: record.track_id.to_uppercase(),
+            language: record.language,
+            session_start_sec: record.media_start_seconds,
+            session_end_sec: record.media_end_seconds,
+            text: record.text,
+            words: record
+                .words
+                .into_iter()
+                .map(|word| CliWordTiming {
+                    word: word.word,
+                    rel_start_sec: word.utterance_start_seconds,
+                    rel_end_sec: word.utterance_end_seconds,
+                    session_start_sec: word.media_start_seconds,
+                    session_end_sec: word.media_end_seconds,
+                })
+                .collect(),
+        }
+    }
 }
 
 fn select_input_device(host: &cpal::Host, filter: Option<&str>) -> Result<cpal::Device> {

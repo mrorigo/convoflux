@@ -52,6 +52,51 @@ The console prints the session directory, usually `recordings/session_YYYYMMDD_H
 
 The WAVs are 16 kHz, 16-bit mono. Use test speech you have permission to record. Recordings and transcripts may contain private content. Review them before sharing.
 
+## Use the transcription library
+
+The workspace also contains `whistle-scribe-core`. It accepts caller-provided audio and emits
+typed events; it does not open devices, install signal handlers, write files, or print to the
+terminal. Complete utterances may use interleaved `f32` audio from 8–192 kHz and 1–8 channels.
+Live utterances can use `UtteranceStream::push_pcm_16khz_mono` for incremental commits. Each
+utterance is limited to 30 seconds; split longer media at known boundaries.
+
+```rust,no_run
+use std::path::PathBuf;
+use std::time::Duration;
+use whistle_scribe_core::{
+    AudioBuffer, AudioFormat, ModelSource, SessionConfig, TranscriptionEvent,
+    TranscriptionSession,
+};
+
+let config = SessionConfig::builder()
+    .model_source(ModelSource::Local(PathBuf::from("whistle.cact")))
+    .build()?;
+let mut session = TranscriptionSession::start(config)?;
+
+// Audio samples are interleaved f32; media timestamps are seconds on the caller's timeline.
+let samples = vec![0.0_f32; 48_000];
+let format = AudioFormat::new(48_000, 1)?;
+let audio = AudioBuffer::new(format, &samples)?;
+session
+    .client()
+    .transcribe("meeting/mix", 12.0, 13.0, audio)?;
+
+while let Some(event) = session.recv_event_timeout(Duration::from_millis(100))? {
+    if let TranscriptionEvent::Final(record) = event {
+        println!("{}", record.text);
+        break;
+    }
+}
+session.shutdown()?;
+# Ok::<(), whistle_scribe_core::Error>(())
+```
+
+Choose `ModelSource::DownloadIfMissing` explicitly when automatic cache download is acceptable.
+One session owns Whistle's process-wide engine; clone its client for submitting multiple tracks.
+The client uses bounded input and event queues and may block under backpressure. Drain events
+during long sessions and submit from a worker thread, not an audio device callback. The library's
+rustdoc has the complete API reference.
+
 ## Report a problem
 
 Include the exact command, macOS version, launch app, input and output device names, and whether you used headphones. Say whether you reached `[READY]`, whether both channels worked, and whether Ctrl+C reached `[DONE]`. If startup stalls, include the last `[TRACE]` line. If transcription is missing, say whether you can hear the speech in the corresponding WAV. A log excerpt with transcript text removed is enough to start.
