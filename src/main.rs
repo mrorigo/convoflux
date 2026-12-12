@@ -44,7 +44,7 @@ struct Cli {
     #[arg(long)]
     no_remote_tap: bool,
 
-    /// Print unfinalized speculative tail tokens ([TAIL]) to stderr in addition to settled [COMMIT] segments
+    /// Print unfinalized speculative tail tokens (\[TAIL\]) to stderr in addition to settled \[COMMIT\] segments
     #[arg(long)]
     show_partials: bool,
 
@@ -54,8 +54,12 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_target(false)
+        .init();
     let cli = Cli::parse();
-    eprintln!("[TRACE] Starting Whistle actor and loading model weights");
+    tracing::debug!("Starting Whistle actor and loading model weights");
 
     let session_stamp = Utc::now().format("%Y%m%d_%H%M%S");
     let session_dir = cli.out_dir.join(format!("session_{session_stamp}"));
@@ -68,7 +72,7 @@ fn main() -> Result<()> {
         cli.show_partials,
         cli.lang,
     )?;
-    eprintln!("[TRACE] Whistle actor ready");
+    tracing::debug!("Whistle actor ready");
     let tx = actor.sender();
 
     let running = Arc::new(AtomicBool::new(true));
@@ -82,24 +86,31 @@ fn main() -> Result<()> {
 
     // --- Channel 1: Outbound System / Bluetooth Headphone Audio ([REMOTE]) ---
     let sys_tap = if !cli.no_remote_tap {
-        eprintln!("[TRACE] Creating REMOTE Core Audio process tap");
+        tracing::debug!(channel = "REMOTE", "Creating Core Audio process tap");
         let (tap_prod, tap_cons) = RingBuffer::<f32>::new(48_000 * 4 * 2);
         let tap = SystemAudioTap::start(tap_prod)?;
-        eprintln!("[TRACE] REMOTE Core Audio process tap created");
+        tracing::debug!(channel = "REMOTE", "Core Audio process tap created");
         let tap_rate = tap.sample_rate as usize;
         let dropped = Arc::clone(&tap.dropped_samples);
         let report_running = Arc::clone(&running);
-        thread::Builder::new().name("tap-drop-monitor".into()).spawn(move || {
-            let mut last = 0;
-            while report_running.load(Ordering::Relaxed) {
-                thread::sleep(std::time::Duration::from_secs(1));
-                let total = dropped.load(Ordering::Relaxed);
-                if total > last {
-                    eprintln!("[WARN] [REMOTE] dropped {} samples due to ring-buffer pressure ({} total)", total - last, total);
-                    last = total;
+        thread::Builder::new()
+            .name("tap-drop-monitor".into())
+            .spawn(move || {
+                let mut last = 0;
+                while report_running.load(Ordering::Relaxed) {
+                    thread::sleep(std::time::Duration::from_secs(1));
+                    let total = dropped.load(Ordering::Relaxed);
+                    if total > last {
+                        tracing::warn!(
+                            channel = "REMOTE",
+                            dropped_samples = total - last,
+                            total_dropped_samples = total,
+                            "Ring buffer pressure dropped audio samples"
+                        );
+                        last = total;
+                    }
                 }
-            }
-        })?;
+            })?;
         println!(
             "[INIT] [REMOTE] Core Audio Process Tap active ({} Hz stereo -> 16 kHz mono)",
             tap_rate
@@ -122,20 +133,20 @@ fn main() -> Result<()> {
         );
         Some(tap)
     } else {
-        eprintln!("[TRACE] REMOTE tap disabled by --no-remote-tap");
+        tracing::debug!(channel = "REMOTE", "Tap disabled by --no-remote-tap");
         None
     };
 
     // --- Channel 2: Active Bluetooth or Built-in Microphone ([LOCAL]) ---
-    eprintln!("[TRACE] Initializing CPAL default host");
+    tracing::debug!("Initializing CPAL default host");
     let host = cpal::default_host();
-    eprintln!("[TRACE] Selecting input microphone");
+    tracing::debug!("Selecting input microphone");
     let mic_device = select_input_device(&host, cli.mic_name.as_deref())?;
-    eprintln!("[TRACE] Microphone selected");
+    tracing::debug!("Microphone selected");
     let mic_label = mic_device.name().unwrap_or_else(|_| "unknown".into());
-    eprintln!("[TRACE] Querying default microphone input configuration");
+    tracing::debug!("Querying default microphone input configuration");
     let mic_config = mic_device.default_input_config()?;
-    eprintln!("[TRACE] Microphone input configuration available");
+    tracing::debug!("Microphone input configuration available");
     let mic_rate = mic_config.sample_rate().0 as usize;
     let mic_channels = mic_config.channels() as usize;
 
@@ -145,18 +156,18 @@ fn main() -> Result<()> {
     );
 
     let (mut mic_prod, mic_cons) = RingBuffer::<f32>::new(48_000 * 4);
-    eprintln!("[TRACE] Building microphone input stream");
+    tracing::debug!("Building microphone input stream");
     let mic_stream = mic_device.build_input_stream(
         &mic_config.into(),
         move |data: &[f32], _| {
             let _ = mic_prod.push_partial_slice(data);
         },
-        |err| eprintln!("[ERROR] [LOCAL] Audio stream error: {err}"),
+        |err| tracing::error!(channel = "LOCAL", error = %err, "Audio stream error"),
         None,
     )?;
-    eprintln!("[TRACE] Starting microphone input stream");
+    tracing::debug!("Starting microphone input stream");
     mic_stream.play()?;
-    eprintln!("[TRACE] Microphone input stream started");
+    tracing::debug!("Microphone input stream started");
 
     let local_cfg = StreamPipelineConfig {
         source: SpeakerSource::Local,

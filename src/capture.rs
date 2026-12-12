@@ -26,6 +26,19 @@ const HANGOVER_FRAMES: usize = 14;
 static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for one audio capture and transcription pipeline.
+///
+/// `in_rate` and `channels` describe the interleaved samples written to the ring buffer.
+/// The consumer downmixes those samples and resamples them to [`SAMPLE_RATE`] before writing
+/// the WAV file or sending audio to the transcription actor. `running` is shared with the
+/// owner thread; setting it to `false` asks the pipeline to drain complete buffered frames and
+/// finalize its current utterance.
+///
+/// # Examples
+///
+/// ```ignore
+/// let config = StreamPipelineConfig { /* capture source and session state */ };
+/// let worker = std::thread::spawn(move || run_capture_pipeline(consumer, config));
+/// ```
 pub struct StreamPipelineConfig {
     /// Origin channel for archived and transcribed samples.
     pub source: SpeakerSource,
@@ -50,8 +63,17 @@ pub struct StreamPipelineConfig {
 /// and drives incremental streaming + word-timestamped finalization on `WhistleActor`.
 /// Captures, archives, and transcribes audio from one ring-buffer consumer.
 ///
+/// Complete frames are processed until shutdown is requested and the remaining complete
+/// frames have drained. A frame counts as speech when its RMS reaches the configured threshold;
+/// short utterances below the minimum duration are discarded.
+///
+/// # Arguments
+/// * `consumer` - SPSC consumer paired with the audio callback's producer.
+/// * `cfg` - Input format, output path, VAD threshold, actor channel, and shutdown state.
+///
 /// # Errors
-/// Returns an error if audio resampling or WAV output fails.
+/// Returns an error if resampler construction/processing, WAV creation/writes, or actor
+/// communication setup fails.
 pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConfig) -> Result<()> {
     let spec = WavSpec {
         channels: 1,
@@ -99,9 +121,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         if mono_accum.iter().all(|&s| s == 0.0) {
             zero_chunks += 1;
             if cfg.source == SpeakerSource::Remote && zero_chunks == 100 {
-                eprintln!(
-                    "[WARN] [REMOTE] Process Tap delivered 3.0s of exact zeros.                      Grant 'Screen & System Audio Recording' in System Settings -> Privacy & Security."
-                );
+                tracing::warn!(channel = "REMOTE", duration_seconds = 3.0, "Process Tap delivered only zero-valued samples; check Screen & System Audio Recording permission");
             }
         } else {
             zero_chunks = 0;

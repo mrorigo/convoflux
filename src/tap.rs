@@ -88,6 +88,10 @@ unsafe extern "C-unwind" fn tap_io_proc(
 }
 
 /// Owns a Core Audio process tap and its private aggregate device.
+///
+/// The object keeps the callback state alive for the lifetime of the running IOProc and tears
+/// down Core Audio resources in reverse creation order when dropped. `start` requires macOS
+/// process-tap support and the system-audio recording permission.
 pub struct SystemAudioTap {
     tap_id: AudioObjectID,
     aggregate_id: AudioObjectID,
@@ -136,18 +140,29 @@ impl Drop for TapResources {
 }
 
 impl SystemAudioTap {
-    /// Creates an unmuted global Core Audio Process Tap (macOS 14.2+) bound to a private
-    /// `AudioAggregateDevice` so outbound headphone/Bluetooth audio is captured pre-codec.
-    /// Creates and starts a system audio tap that writes into `producer`.
+    /// Creates and starts an unmuted global Core Audio Process Tap that writes into `producer`.
+    ///
+    /// The process tap is attached to a private aggregate device so system output can be
+    /// captured before Bluetooth encoding. This requires macOS 14.2 or newer and the user's
+    /// Screen & System Audio Recording permission. The producer must be paired with a live
+    /// consumer that can keep up with the output stream; overflow is counted in
+    /// [`Self::dropped_samples`].
+    ///
+    /// # Arguments
+    /// * `producer` - Lock-free ring-buffer producer used by the real-time HAL callback.
+    ///
+    /// # Returns
+    /// A started tap and its observed output-device sample rate.
     ///
     /// # Errors
-    /// Returns an error when Core Audio cannot create or start any tap resource.
+    /// Returns an error when Core Audio cannot query the output device or create/start any tap
+    /// resource. Resources created before an error are released by an RAII cleanup guard.
     pub fn start(producer: Producer<f32>) -> Result<Self> {
         // SAFETY: Objective-C objects are retained for all messages and Core Audio output
         // pointers refer to initialized local storage. `TapResources` owns each successful
         // HAL allocation until it is transferred to `SystemAudioTap` or cleaned on error.
         unsafe {
-            eprintln!("[TRACE] Creating Core Audio tap description");
+            tracing::debug!("Creating Core Audio tap description");
             let empty_excludes = NSArray::<NSNumber>::new();
             let tap_desc: Retained<CATapDescription> = msg_send![
                 CATapDescription::alloc(),
@@ -169,16 +184,17 @@ impl SystemAudioTap {
                 callback_state: ptr::null_mut(),
                 started: false,
             };
-            eprintln!("[TRACE] Core Audio process tap created (id {tap_id})");
+            tracing::debug!(tap_id, "Core Audio process tap created");
 
-            eprintln!("[TRACE] Querying default output device");
+            tracing::debug!("Querying default output device");
             let default_out_id = get_default_output_device()?;
-            eprintln!(
-                "[TRACE] Default output device id {default_out_id}; querying UID and sample rate"
+            tracing::debug!(
+                device_id = default_out_id,
+                "Querying output device UID and sample rate"
             );
             let output_uid = get_device_uid(default_out_id)?;
             let sample_rate = get_device_sample_rate(default_out_id)?;
-            eprintln!("[TRACE] Output device UID and sample rate obtained ({sample_rate} Hz)");
+            tracing::debug!(sample_rate, "Output device UID and sample rate obtained");
 
             let tap_uuid_str = tap_uuid.UUIDString();
             let tap_list = NSArray::from_retained_slice(&[tap_uuid_str]);
@@ -215,7 +231,7 @@ impl SystemAudioTap {
                 bail!("AudioHardwareCreateAggregateDevice failed with OSStatus {status}");
             }
             resources.aggregate_id = Some(aggregate_id);
-            eprintln!("[TRACE] Core Audio aggregate device created (id {aggregate_id})");
+            tracing::debug!(aggregate_id, "Core Audio aggregate device created");
 
             let dropped_samples = Arc::new(AtomicU64::new(0));
             let callback_state = Box::into_raw(Box::new(TapCallbackState {
@@ -235,14 +251,14 @@ impl SystemAudioTap {
                 bail!("AudioDeviceCreateIOProcID failed with OSStatus {status}");
             }
             resources.io_proc_id = Some(io_proc_id);
-            eprintln!("[TRACE] Core Audio IO proc created");
+            tracing::debug!("Core Audio IO proc created");
 
             let status = AudioDeviceStart(aggregate_id, io_proc_id);
             if status != 0 {
                 bail!("AudioDeviceStart failed with OSStatus {status}");
             }
             resources.started = true;
-            eprintln!("[TRACE] Core Audio aggregate device started");
+            tracing::debug!("Core Audio aggregate device started");
 
             resources.tap_id = None;
             resources.aggregate_id = None;

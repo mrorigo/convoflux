@@ -8,14 +8,20 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-/// Whistle’s required mono PCM sample rate.
+/// Whistle’s required mono PCM sample rate in samples per second.
+///
+/// Capture pipelines resample all input sources to this rate before dispatching audio.
 pub const SAMPLE_RATE: usize = 16_000;
 
 /// Identifies the audio channel that produced a transcript.
+///
+/// Serialized transcript records use uppercase channel names (`LOCAL` or `REMOTE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum SpeakerSource {
+    /// Microphone or other local input audio.
     Local,
+    /// System output captured through the Core Audio process tap.
     Remote,
 }
 
@@ -29,6 +35,9 @@ impl std::fmt::Display for SpeakerSource {
 }
 
 /// A recognized word with utterance-relative and session-relative timing.
+///
+/// All time values are seconds. Utterance-relative values are supplied by Whistle, while
+/// session-relative values add the utterance start offset to those values.
 #[derive(Debug, Clone, Serialize)]
 pub struct WordTiming {
     /// Recognized word, including punctuation when supplied by Whistle.
@@ -43,7 +52,10 @@ pub struct WordTiming {
     pub session_end_sec: f64,
 }
 
-/// A finalized utterance written to the session JSONL transcript.
+/// A finalized utterance written as one JSON object per line in the session transcript.
+///
+/// `words` can be empty when the inference engine does not return word timestamps. Session
+/// timing is monotonic relative to recording start; `wall_clock_utc` is the wall-clock anchor.
 #[derive(Debug, Clone, Serialize)]
 pub struct TranscriptRecord {
     /// UTC wall-clock time when this record was finalized.
@@ -63,6 +75,10 @@ pub struct TranscriptRecord {
 }
 
 /// Commands serialized by the single Whistle inference actor.
+///
+/// Send commands through [`WhistleActor::sender`]. A streaming utterance starts with
+/// `StreamStart`, receives zero or more `StreamPush` chunks, and ends with `StreamFinish`.
+/// If the stream slot is occupied, the request can be finalized through `BatchTranscribe`.
 pub enum TranscriberCmd {
     /// Start an incremental streaming session for an active utterance.
     StreamStart {
@@ -106,6 +122,7 @@ pub enum TranscriberCmd {
         /// Full 16 kHz mono utterance to transcribe.
         full_pcm: Vec<f32>,
     },
+    /// Stop accepting work after commands already queued on the channel have been handled.
     Shutdown,
 }
 
@@ -114,7 +131,8 @@ pub enum TranscriberCmd {
 /// INVARIANT: `cactus-rs` enforces a single Whistle model instance per process sharing one
 /// engine lock. Funneling both `[LOCAL]` and `[REMOTE]` pipelines through this actor prevents
 /// `Error::EngineBusy` and guarantees deterministic ordering of incremental commits and JSONL logs.
-/// Owns the Whistle engine thread and accepts serialized transcription commands.
+/// Owns the Whistle engine thread and accepts serialized transcription commands. Create one
+/// actor for the process and clone its command sender into each capture pipeline.
 pub struct WhistleActor {
     tx: Sender<TranscriberCmd>,
     handle: Option<JoinHandle<Result<()>>>,
@@ -122,6 +140,15 @@ pub struct WhistleActor {
 
 impl WhistleActor {
     /// Loads the model and starts the inference actor.
+    ///
+    /// Uses the provided model file when `weights_path` is set; otherwise fetches the default
+    /// model into the cactus cache. The actor appends finalized utterances to `jsonl_path`.
+    ///
+    /// # Arguments
+    /// * `weights_path` - Optional local `.cact` file; `None` uses the library's model cache.
+    /// * `jsonl_path` - JSONL transcript destination, created if absent.
+    /// * `print_partials` - Whether speculative streaming text is shown in diagnostics.
+    /// * `language` - Optional language pin; `None` enables automatic language detection.
     ///
     /// # Errors
     /// Returns an error if model loading, engine construction, file opening, or thread creation fails.
@@ -131,14 +158,14 @@ impl WhistleActor {
         print_partials: bool,
         language: Option<Language>,
     ) -> Result<Self> {
-        eprintln!("[TRACE] Loading Whistle weights");
+        tracing::debug!("Loading Whistle weights");
         let weights = match weights_path {
             Some(p) => Weights::from_file(p)?,
             None => Weights::fetch()?,
         };
-        eprintln!(
-            "[TRACE] Whistle weights loaded ({} bytes); building engine",
-            weights.len()
+        tracing::debug!(
+            weight_bytes = weights.len(),
+            "Whistle weights loaded; building engine"
         );
         let whistle = Whistle::builder(weights)
             .options(
@@ -147,7 +174,7 @@ impl WhistleActor {
                     .with_word_timestamps(true),
             )
             .build()?;
-        eprintln!("[TRACE] Whistle engine built");
+        tracing::debug!("Whistle engine built");
 
         let jsonl_file = OpenOptions::new()
             .create(true)
@@ -159,7 +186,7 @@ impl WhistleActor {
         let handle = thread::Builder::new()
             .name("whistle-inference-actor".into())
             .spawn(move || run_actor(whistle, rx, writer, print_partials))?;
-        eprintln!("[TRACE] Whistle actor thread started");
+        tracing::debug!("Whistle actor thread started");
 
         Ok(Self {
             tx,
@@ -168,11 +195,17 @@ impl WhistleActor {
     }
 
     /// Returns a sender for capture and transcription commands.
+    ///
+    /// Clone this sender for every producer that needs to submit transcription work. Channel
+    /// sends are thread-safe and all messages are processed by the one engine-owning thread.
     pub fn sender(&self) -> Sender<TranscriberCmd> {
         self.tx.clone()
     }
 
     /// Stops the actor after processing commands already queued.
+    ///
+    /// Consumes the actor so callers cannot accidentally submit more commands after shutdown.
+    /// A disconnected command channel also causes the worker to flush its JSONL writer.
     ///
     /// # Errors
     /// Returns an error if the actor thread panics or transcript output cannot be flushed.
@@ -215,7 +248,7 @@ fn run_actor(
                     Ok(stream) => stream,
                     Err(e) => {
                         let _ = response.send(false);
-                        eprintln!("[WARN] Failed to open Whistle stream: {e}");
+                        tracing::warn!(error = %e, "Failed to open Whistle stream");
                         continue;
                     }
                 };
@@ -236,13 +269,10 @@ fn run_actor(
                                     last_committed_len = update.text().len();
                                 }
                                 if print_partials && !update.pending().trim().is_empty() {
-                                    eprintln!(
-                                        "           [{source}] [TAIL]   {}",
-                                        update.pending().trim()
-                                    );
+                                    tracing::debug!(channel = %source, partial = %update.pending().trim(), "Unfinalized transcription partial");
                                 }
                             }
-                            Err(e) => eprintln!("[WARN] Whistle stream.push error: {e}"),
+                            Err(e) => tracing::warn!(error = %e, "Whistle stream.push failed"),
                         },
                         Ok(TranscriberCmd::StreamFinish {
                             utterance_id: id,
@@ -269,7 +299,7 @@ fn run_actor(
                                 &full_pcm,
                                 &mut jsonl_writer,
                             ) {
-                                eprintln!("[WARN] Word-timestamp finalization failed: {e}");
+                                tracing::warn!(error = %e, "Word-timestamp finalization failed");
                             }
                             break;
                         }
@@ -339,7 +369,7 @@ fn process_batch(whistle: &mut Whistle, cmd: TranscriberCmd, writer: &mut BufWri
             &full_pcm,
             writer,
         ) {
-            eprintln!("[WARN] Batch transcription failed: {e}");
+            tracing::warn!(error = %e, "Batch transcription failed");
         }
     }
 }
