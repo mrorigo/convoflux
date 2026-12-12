@@ -96,11 +96,18 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
     let mut wav_writer = WavWriter::new(BufWriter::new(File::create(&cfg.wav_path)?), spec)?;
 
     // 30 ms analysis frame at native input sample rate
-    let chunk_frames = (cfg.in_rate * 30) / 1000;
+    let chunk_frames = cfg
+        .in_rate
+        .checked_mul(30)
+        .context("Input sample rate overflowed while computing frame size")?
+        / 1000;
     ensure!(
         chunk_frames > 0,
         "Input sample rate is too low for 30 ms frames"
     );
+    let chunk_samples = chunk_frames
+        .checked_mul(cfg.channels)
+        .context("Input frame size overflowed while computing channel samples")?;
     let mut resampler = build_resampler(cfg.in_rate, SAMPLE_RATE, chunk_frames)?;
 
     let mut mono_accum = Vec::with_capacity(chunk_frames * 2);
@@ -113,8 +120,8 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
     let mut silence_frames: usize = 0;
     let mut zero_chunks: usize = 0;
 
-    while cfg.running.load(Ordering::SeqCst) || consumer.slots() >= chunk_frames * cfg.channels {
-        if consumer.slots() < chunk_frames * cfg.channels {
+    while cfg.running.load(Ordering::SeqCst) || consumer.slots() >= chunk_samples {
+        if consumer.slots() < chunk_samples {
             if !cfg.running.load(Ordering::SeqCst) {
                 break;
             }

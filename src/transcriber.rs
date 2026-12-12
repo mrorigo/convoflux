@@ -273,9 +273,15 @@ fn run_actor(
                         }) if id == utterance_id => match stream.push(&pcm) {
                             Ok(update) => {
                                 if update.text().len() > last_committed_len {
-                                    let delta = update.text()[last_committed_len..].trim();
-                                    if !delta.is_empty() {
-                                        println!("[{session_start_sec:07.2}s] [{source}] [COMMIT] {delta}");
+                                    match update.text().get(last_committed_len..) {
+                                        Some(delta) if !delta.trim().is_empty() => {
+                                            println!("[{session_start_sec:07.2}s] [{source}] [COMMIT] {}", delta.trim());
+                                        }
+                                        Some(_) => {}
+                                        None => tracing::warn!(
+                                            channel = %source,
+                                            "Whistle revised a committed prefix at a non-character boundary"
+                                        ),
                                     }
                                     last_committed_len = update.text().len();
                                 }
@@ -295,11 +301,18 @@ fn run_actor(
                             match stream.finish() {
                                 Ok(last) => {
                                     if last.text().len() > last_committed_len {
-                                        let delta = last.text()[last_committed_len..].trim();
-                                        if !delta.is_empty() {
-                                            println!(
-                                                "[{start:07.2}s] [{finish_source}] [COMMIT] {delta}"
-                                            );
+                                        match last.text().get(last_committed_len..) {
+                                            Some(delta) if !delta.trim().is_empty() => {
+                                                println!(
+                                                    "[{start:07.2}s] [{finish_source}] [COMMIT] {}",
+                                                    delta.trim()
+                                                );
+                                            }
+                                            Some(_) => {}
+                                            None => tracing::warn!(
+                                                channel = %finish_source,
+                                                "Whistle revised a committed prefix at a non-character boundary"
+                                            ),
                                         }
                                     }
                                 }
