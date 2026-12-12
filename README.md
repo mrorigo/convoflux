@@ -1,37 +1,57 @@
-# bt-whistle-scribe
+# bt-whistle-scribe beta
 
-Dual-channel macOS Bluetooth/System audio capture and real-time attributed speech-to-text built in Rust with `cactus-rs` (**Whistle**).
+Record your microphone and Mac playback as separate channels and transcribe both on your Mac with Whistle. The console labels your microphone `LOCAL` and system playback `REMOTE`. Transcription runs locally. The first build and first launch may need internet access to download the engine and model weights.
 
-## Architecture Overview
+## Set up
 
-1. **Outbound Headphone/Bluetooth Tap (`[REMOTE]`):** Uses macOS 14.2+ Core Audio Process Tap (`AudioHardwareCreateProcessTap` + private `AudioAggregateDevice`) to intercept 48 kHz float32 stereo PCM before AAC/SBC encoding without muting playback or forcing Bluetooth HFP profile degradation.
-2. **Microphone Input (`[LOCAL]`):** Captures your Bluetooth headset mic (when already in a call) or MacBook built-in mic (`--mic-name MacBook` to preserve A2DP stereo playback during solo dictation).
-3. **Two-Stage Streaming + Word Alignment (`WhistleActor`):**
-   - **Incremental Streaming Commits:** Pushes ~240 ms 16 kHz mono chunks into `whistle.stream()` (`stream.push()` / `stream.finish()`), emitting low-latency `[COMMIT]` text deltas as Whistle settles on words.
-   - **Word-Level Timestamps:** Upon utterance pause/completion, aligns exact per-word offsets via `whistle.transcribe()` (`transcript.words()`) anchored to the monotonic session clock, persisting structured records to `transcript.jsonl` alongside lossless 16 kHz mono `local_mic.wav` and `remote_tap.wav`.
+Use an Apple Silicon Mac running macOS 14.2 or later, with Rust and Cargo installed. Run the beta from **Terminal.app**. A launch attributed to VS Code has stalled during microphone setup on the development Mac.
 
-## Prerequisites
+From a clean checkout, build once from the repository root. This embeds the microphone and system audio permission descriptions in the app binary.
 
-- **Apple Silicon Mac (`aarch64-apple-darwin`)** running **macOS 14.2+** (`cactus-rs` links Cactus Compute's prebuilt Apple Silicon engine; Intel macOS is unsupported upstream).
-- **Rust toolchain** (`cargo`).
-- **Permissions:** `.cargo/config.toml` embeds `Info.plist` directly into `__TEXT,__info_plist` so macOS prompts for **Microphone** and **Screen & System Audio Recording** permissions.
-
-## Usage
-
-```bash
-# Build and run (auto-downloads & caches SHA-256 verified whistle.cact on first run)
-cargo run --release -- --show-partials
-
-# Solo dictation while listening to music on Bluetooth headphones (keeps A2DP stereo active):
-cargo run --release -- --mic-name "MacBook"
-
-# Use local whistle.cact weights offline:
-cargo run --release -- --weights ./whistle.cact
+```sh
+cargo rustc --release --locked -- -C "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$PWD/Info.plist"
 ```
 
-## Output Artifacts
+When prompted, allow microphone access. For the playback test, also allow system audio recording. If a prompt was dismissed, check **System Settings → Privacy & Security → Microphone** and **Screen & System Audio Recording**, then relaunch.
 
-Each session creates `recordings/session_YYYYMMDD_HHMMSS/`:
-- `local_mic.wav` — 16 kHz, 16-bit mono PCM archive of `[LOCAL]` audio.
-- `remote_tap.wav` — 16 kHz, 16-bit mono PCM archive of `[REMOTE]` audio.
-- `transcript.jsonl` — Append-only JSON Lines ledger with `source`, `language`, `session_start_sec`, `session_end_sec`, `text`, and `words[]` (`word`, `rel_start_sec`, `rel_end_sec`, `session_start_sec`, `session_end_sec`).
+## Run the smoke tests
+
+**1. Microphone only**
+
+```sh
+./target/release/bt-whistle-scribe --no-remote-tap --lang en
+```
+
+Wait for `[READY]`. Speak a few English sentences, pause between them, and look for `[LOCAL]` text. After each pause, check that the final summary includes word times. Press Ctrl+C and wait for `[DONE]`.
+
+**2. Microphone and system playback**
+
+```sh
+./target/release/bt-whistle-scribe --lang en
+```
+
+Once you see `[READY]`, speak a sentence, pause, then play a separate spoken clip on the Mac. Use headphones if available so the mic doesn't also pick up the clip. Check for your speech under `[LOCAL]` and playback under `[REMOTE]`. Try overlapping them once and check that both utterances appear in the final transcript. Stop with Ctrl+C and confirm the output files open.
+
+## Useful options
+
+| Option | What it does |
+| --- | --- |
+| `--lang en` | Pins English. Omit for automatic detection. Whistle accepts one language per run: `en`, `de`, `fr`, `es`, `it`, `nl`, or `pl`. Swedish is unsupported. |
+| `--mic-name MacBook` | Selects the first microphone whose name contains `MacBook`. |
+| `--show-partials` | Shows tentative streaming text alongside settled `[COMMIT]` text. |
+| `--out-dir PATH` | Changes the output root from `recordings/`. |
+| `--weights PATH` | Uses an existing local `whistle.cact` file. |
+
+## Check the recording
+
+The console prints the session directory, usually `recordings/session_YYYYMMDD_HHMMSS/`.
+
+- `local_mic.wav` contains microphone audio.
+- `remote_tap.wav` contains system playback and is created when the tap is enabled.
+- `transcript.jsonl` contains one JSON record per finalized utterance, with the source, language, text, and word times relative to the utterance and the session.
+
+The WAVs are 16 kHz, 16-bit mono. Use test speech you have permission to record. Recordings and transcripts may contain private content. Review them before sharing.
+
+## Report a problem
+
+Include the exact command, macOS version, launch app, input and output device names, and whether you used headphones. Say whether you reached `[READY]`, whether both channels worked, and whether Ctrl+C reached `[DONE]`. If startup stalls, include the last `[TRACE]` line. If transcription is missing, say whether you can hear the speech in the corresponding WAV. A log excerpt with transcript text removed is enough to start.

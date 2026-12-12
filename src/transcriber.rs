@@ -108,7 +108,11 @@ impl WhistleActor {
             weights.len()
         );
         let whistle = Whistle::builder(weights)
-            .options(TranscribeOptions::new().with_language(language))
+            .options(
+                TranscribeOptions::new()
+                    .with_language(language)
+                    .with_word_timestamps(true),
+            )
             .build()?;
         eprintln!("[TRACE] Whistle engine built");
 
@@ -314,17 +318,12 @@ fn finalize_with_word_timestamps(
         return Ok(());
     }
 
-    let utterance_duration = (session_end_sec - session_start_sec).max(0.0);
     let raw_words = transcript.words();
     let mut words = Vec::with_capacity(raw_words.len());
 
-    for (idx, w) in raw_words.iter().enumerate() {
-        let rel_start = w.start() as f64;
-        let rel_end = if idx + 1 < raw_words.len() {
-            (raw_words[idx + 1].start() as f64).max(rel_start)
-        } else {
-            utterance_duration.max(rel_start)
-        };
+    for w in raw_words {
+        let rel_start = f64::from(w.start());
+        let rel_end = f64::from(w.end());
 
         words.push(WordTiming {
             word: w.word().to_string(),
