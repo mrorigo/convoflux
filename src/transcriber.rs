@@ -220,6 +220,17 @@ impl WhistleActor {
     }
 }
 
+impl Drop for WhistleActor {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.tx.send(TranscriberCmd::Shutdown);
+            if handle.join().is_err() {
+                tracing::error!("Whistle actor thread panicked during drop");
+            }
+        }
+    }
+}
+
 fn run_actor(
     whistle: Whistle,
     rx: Receiver<TranscriberCmd>,
@@ -281,14 +292,19 @@ fn run_actor(
                             session_end_sec: end,
                             full_pcm,
                         }) if id == utterance_id => {
-                            if let Ok(last) = stream.finish() {
-                                if last.text().len() > last_committed_len {
-                                    let delta = last.text()[last_committed_len..].trim();
-                                    if !delta.is_empty() {
-                                        println!(
-                                            "[{start:07.2}s] [{finish_source}] [COMMIT] {delta}"
-                                        );
+                            match stream.finish() {
+                                Ok(last) => {
+                                    if last.text().len() > last_committed_len {
+                                        let delta = last.text()[last_committed_len..].trim();
+                                        if !delta.is_empty() {
+                                            println!(
+                                                "[{start:07.2}s] [{finish_source}] [COMMIT] {delta}"
+                                            );
+                                        }
                                     }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(error = %error, "Whistle stream.finish failed")
                                 }
                             }
                             if let Err(e) = finalize_with_word_timestamps(

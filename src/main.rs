@@ -201,13 +201,13 @@ fn main() -> Result<()> {
     drop(mic_stream);
     drop(sys_tap);
 
-    for handle in worker_handles {
+    let workers_result = worker_handles.into_iter().try_for_each(|handle| {
         handle
             .join()
-            .map_err(|_| anyhow::anyhow!("Capture thread panicked"))??;
-    }
-
+            .map_err(|_| anyhow::anyhow!("Capture thread panicked"))?
+    });
     actor.shutdown()?;
+    workers_result?;
     println!("[DONE] Session archived in '{}'.", session_dir.display());
     Ok(())
 }

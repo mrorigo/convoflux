@@ -1,5 +1,5 @@
 use crate::transcriber::{SpeakerSource, TranscriberCmd, SAMPLE_RATE};
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rtrb::Consumer;
 use rubato::{
@@ -72,9 +72,21 @@ pub struct StreamPipelineConfig {
 /// * `cfg` - Input format, output path, VAD threshold, actor channel, and shutdown state.
 ///
 /// # Errors
-/// Returns an error if resampler construction/processing, WAV creation/writes, or actor
-/// communication setup fails.
+/// Returns an error for invalid input dimensions or VAD thresholds, if resampler
+/// construction/processing or WAV output fails, or if the transcription actor disconnects.
 pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConfig) -> Result<()> {
+    ensure!(
+        cfg.in_rate > 0,
+        "Input sample rate must be greater than zero"
+    );
+    ensure!(
+        cfg.channels > 0,
+        "Input channel count must be greater than zero"
+    );
+    ensure!(
+        cfg.vad_rms_threshold.is_finite() && cfg.vad_rms_threshold >= 0.0,
+        "VAD RMS threshold must be finite and non-negative"
+    );
     let spec = WavSpec {
         channels: 1,
         sample_rate: SAMPLE_RATE as u32,
@@ -85,6 +97,10 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
 
     // 30 ms analysis frame at native input sample rate
     let chunk_frames = (cfg.in_rate * 30) / 1000;
+    ensure!(
+        chunk_frames > 0,
+        "Input sample rate is too low for 30 ms frames"
+    );
     let mut resampler = build_resampler(cfg.in_rate, SAMPLE_RATE, chunk_frames)?;
 
     let mut mono_accum = Vec::with_capacity(chunk_frames * 2);
@@ -153,13 +169,17 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
                 active_utterance_id = Some(id);
                 utterance_start_sec = cfg.session_epoch.elapsed().as_secs_f64();
                 let (response_tx, response_rx) = mpsc::channel();
-                let _ = cfg.tx.send(TranscriberCmd::StreamStart {
-                    utterance_id: id,
-                    source: cfg.source,
-                    session_start_sec: utterance_start_sec,
-                    response: response_tx,
-                });
-                streaming_utterance = response_rx.recv().unwrap_or(false);
+                cfg.tx
+                    .send(TranscriberCmd::StreamStart {
+                        utterance_id: id,
+                        source: cfg.source,
+                        session_start_sec: utterance_start_sec,
+                        response: response_tx,
+                    })
+                    .context("Transcription actor disconnected before stream start")?;
+                streaming_utterance = response_rx
+                    .recv()
+                    .context("Transcription actor dropped the stream-start response")?;
             }
             utterance_buf.extend_from_slice(&resampled);
             if streaming_utterance {
@@ -177,10 +197,12 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         if let Some(id) = active_utterance_id.filter(|_| streaming_utterance) {
             if stream_pending_buf.len() >= STREAM_PUSH_SAMPLES {
                 let chunk: Vec<f32> = stream_pending_buf.drain(..STREAM_PUSH_SAMPLES).collect();
-                let _ = cfg.tx.send(TranscriberCmd::StreamPush {
-                    utterance_id: id,
-                    pcm: chunk,
-                });
+                cfg.tx
+                    .send(TranscriberCmd::StreamPush {
+                        utterance_id: id,
+                        pcm: chunk,
+                    })
+                    .context("Transcription actor disconnected while pushing audio")?;
             }
         }
 
@@ -196,7 +218,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
                 &mut stream_pending_buf,
                 &mut silence_frames,
                 &mut streaming_utterance,
-            );
+            )?;
         }
     }
 
@@ -210,7 +232,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
             &mut stream_pending_buf,
             &mut silence_frames,
             &mut streaming_utterance,
-        );
+        )?;
     }
 
     wav_writer.finalize()?;
@@ -225,16 +247,18 @@ fn flush_utterance(
     stream_pending_buf: &mut Vec<f32>,
     silence_frames: &mut usize,
     streaming_utterance: &mut bool,
-) {
+) -> Result<()> {
     if let Some(id) = active_utterance_id.take() {
         let end_sec = cfg.session_epoch.elapsed().as_secs_f64();
         let full_pcm = std::mem::take(utterance_buf);
         // Send the final short tail before the finish marker.
         if *streaming_utterance && !stream_pending_buf.is_empty() {
-            let _ = cfg.tx.send(TranscriberCmd::StreamPush {
-                utterance_id: id,
-                pcm: std::mem::take(stream_pending_buf),
-            });
+            cfg.tx
+                .send(TranscriberCmd::StreamPush {
+                    utterance_id: id,
+                    pcm: std::mem::take(stream_pending_buf),
+                })
+                .context("Transcription actor disconnected while flushing audio")?;
         }
         *silence_frames = 0;
 
@@ -255,11 +279,14 @@ fn flush_utterance(
                     full_pcm,
                 }
             };
-            let _ = cfg.tx.send(cmd);
+            cfg.tx
+                .send(cmd)
+                .context("Transcription actor disconnected while finalizing audio")?;
         }
         stream_pending_buf.clear();
         *streaming_utterance = false;
     }
+    Ok(())
 }
 
 fn build_resampler(in_rate: usize, out_rate: usize, chunk_size: usize) -> Result<SincFixedIn<f32>> {
