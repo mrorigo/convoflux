@@ -73,6 +73,19 @@ fn main() -> Result<()> {
         let (tap_prod, tap_cons) = RingBuffer::<f32>::new(48_000 * 4 * 2);
         let tap = SystemAudioTap::start(tap_prod)?;
         let tap_rate = tap.sample_rate as usize;
+        let dropped = Arc::clone(&tap.dropped_samples);
+        let report_running = Arc::clone(&running);
+        thread::Builder::new().name("tap-drop-monitor".into()).spawn(move || {
+            let mut last = 0;
+            while report_running.load(Ordering::Relaxed) {
+                thread::sleep(std::time::Duration::from_secs(1));
+                let total = dropped.load(Ordering::Relaxed);
+                if total > last {
+                    eprintln!("[WARN] [REMOTE] dropped {} samples due to ring-buffer pressure ({} total)", total - last, total);
+                    last = total;
+                }
+            }
+        })?;
         println!(
             "[INIT] [REMOTE] Core Audio Process Tap active ({} Hz stereo -> 16 kHz mono)",
             tap_rate
@@ -115,7 +128,7 @@ fn main() -> Result<()> {
     let mic_stream = mic_device.build_input_stream(
         &mic_config.into(),
         move |data: &[f32], _| {
-            let _ = mic_prod.push_slice(data);
+            let _ = mic_prod.push_partial_slice(data);
         },
         |err| eprintln!("[ERROR] [LOCAL] Audio stream error: {err}"),
         None,
@@ -147,8 +160,10 @@ fn main() -> Result<()> {
         thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    println!("
-[STOP] Flushing audio buffers and finalizing transcripts...");
+    println!(
+        "
+[STOP] Flushing audio buffers and finalizing transcripts..."
+    );
     drop(mic_stream);
     drop(sys_tap);
 

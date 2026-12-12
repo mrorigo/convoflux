@@ -56,6 +56,7 @@ pub enum TranscriberCmd {
         utterance_id: u64,
         source: SpeakerSource,
         session_start_sec: f64,
+        response: Sender<bool>,
     },
     /// Push 16 kHz mono PCM samples to the active Whistle stream for incremental commits.
     StreamPush {
@@ -91,7 +92,11 @@ pub struct WhistleActor {
 }
 
 impl WhistleActor {
-    pub fn spawn(weights_path: Option<&Path>, jsonl_path: &Path, print_partials: bool) -> Result<Self> {
+    pub fn spawn(
+        weights_path: Option<&Path>,
+        jsonl_path: &Path,
+        print_partials: bool,
+    ) -> Result<Self> {
         let weights = match weights_path {
             Some(p) => Weights::from_file(p)?,
             None => Weights::fetch()?,
@@ -129,135 +134,160 @@ impl WhistleActor {
 }
 
 fn run_actor(
-    mut whistle: Whistle,
+    whistle: Whistle,
     rx: Receiver<TranscriberCmd>,
     mut jsonl_writer: BufWriter<File>,
     print_partials: bool,
 ) -> Result<()> {
-    // Active incremental stream state (at most one live stream at a time; crosstalk queues as BatchTranscribe)
-    let mut active_stream: Option<(u64, SpeakerSource, f64, cactus_rs::whistle::Stream<'_>)> = None;
-    let mut last_committed_len: usize = 0;
+    let mut engine = Box::new(whistle);
+    let mut pending_batches: Vec<TranscriberCmd> = Vec::new();
 
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let cmd = match rx.recv() {
+            Ok(cmd) => cmd,
+            Err(_) => break,
+        };
         match cmd {
-            TranscriberCmd::Shutdown => {
-                if let Some((_, _, _, stream)) = active_stream.take() {
-                    let _ = stream.finish();
-                }
-                jsonl_writer.flush()?;
-                break;
-            }
-
+            TranscriberCmd::Shutdown => break,
             TranscriberCmd::StreamStart {
                 utterance_id,
                 source,
                 session_start_sec,
+                response,
             } => {
-                // Only open live stream if engine is idle; otherwise StreamFinish falls back to full_pcm
-                if active_stream.is_none() {
-                    match whistle.stream() {
-                        Ok(stream) => {
-                            active_stream = Some((utterance_id, source, session_start_sec, stream));
-                            last_committed_len = 0;
-                        }
-                        Err(e) => {
-                            eprintln!("[WARN] Failed to open Whistle stream: {e}");
-                        }
+                // The engine is boxed at a stable address. The scoped stream never escapes
+                // this command handler, so its mutable borrow ends before batch processing.
+                let mut stream = match engine.stream() {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        let _ = response.send(false);
+                        eprintln!("[WARN] Failed to open Whistle stream: {e}");
+                        continue;
                     }
-                }
-            }
-
-            TranscriberCmd::StreamPush { utterance_id, pcm } => {
-                if let Some((active_id, source, start_sec, ref mut stream)) = active_stream {
-                    if active_id == utterance_id {
-                        match stream.push(&pcm) {
+                };
+                let _ = response.send(true);
+                let mut last_committed_len = 0usize;
+                loop {
+                    match rx.recv() {
+                        Ok(TranscriberCmd::StreamPush {
+                            utterance_id: id,
+                            pcm,
+                        }) if id == utterance_id => match stream.push(&pcm) {
                             Ok(update) => {
-                                let committed = update.text();
-                                let pending = update.pending();
-
-                                // Emit newly settled incremental commits immediately
-                                if committed.len() > last_committed_len {
-                                    let delta = committed[last_committed_len..].trim();
+                                if update.text().len() > last_committed_len {
+                                    let delta = update.text()[last_committed_len..].trim();
                                     if !delta.is_empty() {
-                                        println!("[{start_sec:07.2}s] [{source}] [COMMIT] {delta}");
+                                        println!("[{session_start_sec:07.2}s] [{source}] [COMMIT] {delta}");
                                     }
-                                    last_committed_len = committed.len();
+                                    last_committed_len = update.text().len();
                                 }
-
-                                if print_partials && !pending.trim().is_empty() {
-                                    eprintln!("           [{source}] [TAIL]   {}", pending.trim());
+                                if print_partials && !update.pending().trim().is_empty() {
+                                    eprintln!(
+                                        "           [{source}] [TAIL]   {}",
+                                        update.pending().trim()
+                                    );
                                 }
                             }
-                            Err(e) => {
-                                eprintln!("[WARN] Whistle stream.push error: {e}");
+                            Err(e) => eprintln!("[WARN] Whistle stream.push error: {e}"),
+                        },
+                        Ok(TranscriberCmd::StreamFinish {
+                            utterance_id: id,
+                            source: finish_source,
+                            session_start_sec: start,
+                            session_end_sec: end,
+                            full_pcm,
+                        }) if id == utterance_id => {
+                            if let Ok(last) = stream.finish() {
+                                if last.text().len() > last_committed_len {
+                                    let delta = last.text()[last_committed_len..].trim();
+                                    if !delta.is_empty() {
+                                        println!(
+                                            "[{start:07.2}s] [{finish_source}] [COMMIT] {delta}"
+                                        );
+                                    }
+                                }
                             }
+                            if let Err(e) = finalize_with_word_timestamps(
+                                &mut engine,
+                                finish_source,
+                                start,
+                                end,
+                                &full_pcm,
+                                &mut jsonl_writer,
+                            ) {
+                                eprintln!("[WARN] Word-timestamp finalization failed: {e}");
+                            }
+                            break;
                         }
+                        Ok(batch @ TranscriberCmd::BatchTranscribe { .. }) => {
+                            pending_batches.push(batch)
+                        }
+                        Ok(TranscriberCmd::StreamStart { response, .. }) => {
+                            let _ = response.send(false);
+                        }
+                        Ok(TranscriberCmd::Shutdown) | Err(_) => {
+                            drop(stream);
+                            jsonl_writer.flush()?;
+                            return Ok(());
+                        }
+                        // Ignore chunks and finishes belonging to an utterance that lost the stream slot.
+                        Ok(
+                            TranscriberCmd::StreamPush { .. } | TranscriberCmd::StreamFinish { .. },
+                        ) => {}
                     }
                 }
+                for batch in pending_batches.drain(..) {
+                    process_batch(&mut engine, batch, &mut jsonl_writer);
+                }
             }
-
+            batch @ TranscriberCmd::BatchTranscribe { .. } => {
+                process_batch(&mut engine, batch, &mut jsonl_writer)
+            }
+            // Orphaned pushes / finishes belong to a secondary utterance; its finish is handled as batch below.
+            TranscriberCmd::StreamPush { .. } => {}
             TranscriberCmd::StreamFinish {
-                utterance_id,
                 source,
                 session_start_sec,
                 session_end_sec,
                 full_pcm,
+                ..
             } => {
-                // If this utterance owned the active stream, flush its final committed tail
-                if active_stream
-                    .as_ref()
-                    .map(|(id, _, _, _)| *id == utterance_id)
-                    .unwrap_or(false)
-                {
-                    let (_, _, _, stream) = active_stream.take().unwrap();
-                    if let Ok(last) = stream.finish() {
-                        let committed = last.text();
-                        if committed.len() > last_committed_len {
-                            let delta = committed[last_committed_len..].trim();
-                            if !delta.is_empty() {
-                                println!(
-                                    "[{session_start_sec:07.2}s] [{source}] [COMMIT] {delta}"
-                                );
-                            }
-                        }
-                    }
-                    last_committed_len = 0;
-                }
-
-                // Run word-level timestamp alignment pass over the completed utterance buffer
-                if let Err(e) = finalize_with_word_timestamps(
-                    &mut whistle,
-                    source,
-                    session_start_sec,
-                    session_end_sec,
-                    &full_pcm,
+                process_batch(
+                    &mut engine,
+                    TranscriberCmd::BatchTranscribe {
+                        source,
+                        session_start_sec,
+                        session_end_sec,
+                        full_pcm,
+                    },
                     &mut jsonl_writer,
-                ) {
-                    eprintln!("[WARN] Word-timestamp finalization failed: {e}");
-                }
-            }
-
-            TranscriberCmd::BatchTranscribe {
-                source,
-                session_start_sec,
-                session_end_sec,
-                full_pcm,
-            } => {
-                if let Err(e) = finalize_with_word_timestamps(
-                    &mut whistle,
-                    source,
-                    session_start_sec,
-                    session_end_sec,
-                    &full_pcm,
-                    &mut jsonl_writer,
-                ) {
-                    eprintln!("[WARN] Batch transcription failed: {e}");
-                }
+                );
             }
         }
     }
-
+    jsonl_writer.flush()?;
     Ok(())
+}
+
+fn process_batch(whistle: &mut Whistle, cmd: TranscriberCmd, writer: &mut BufWriter<File>) {
+    if let TranscriberCmd::BatchTranscribe {
+        source,
+        session_start_sec,
+        session_end_sec,
+        full_pcm,
+    } = cmd
+    {
+        if let Err(e) = finalize_with_word_timestamps(
+            whistle,
+            source,
+            session_start_sec,
+            session_end_sec,
+            &full_pcm,
+            writer,
+        ) {
+            eprintln!("[WARN] Batch transcription failed: {e}");
+        }
+    }
 }
 
 fn finalize_with_word_timestamps(
@@ -319,8 +349,10 @@ fn finalize_with_word_timestamps(
     };
 
     serde_json::to_writer(&mut *jsonl_writer, &record)?;
-    jsonl_writer.write_all(b"
-")?;
+    jsonl_writer.write_all(
+        b"
+",
+    )?;
     jsonl_writer.flush()?;
     Ok(())
 }

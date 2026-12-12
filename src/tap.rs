@@ -4,15 +4,15 @@ use objc2::{msg_send, AnyThread};
 use objc2_core_audio::{
     kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
-    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID,
-    AudioDeviceStart, AudioDeviceStop, AudioHardwareCreateAggregateDevice,
-    AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice,
-    AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData,
-    AudioObjectID, AudioObjectPropertyAddress, CATapDescription, CATapMuteBehavior,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, AudioDeviceCreateIOProcID,
+    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
+    AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
+    AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress, CATapDescription,
+    CATapMuteBehavior,
 };
 use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
-use objc2_core_foundation::CFString;
+use objc2_core_foundation::{CFDictionary, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
 use rtrb::Producer;
 use std::ffi::c_void;
@@ -61,11 +61,11 @@ unsafe extern "C-unwind" fn tap_io_proc(
         }
         let float_count = (buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
         let samples = std::slice::from_raw_parts(buf.mData as *const f32, float_count);
-        let written = state.producer.push_slice(samples);
-        if written < samples.len() {
+        let (_, remainder) = state.producer.push_partial_slice(samples);
+        if !remainder.is_empty() {
             state
                 .dropped_samples
-                .fetch_add((samples.len() - written) as u64, Ordering::Relaxed);
+                .fetch_add(remainder.len() as u64, Ordering::Relaxed);
         }
     }
     0
@@ -95,7 +95,7 @@ impl SystemAudioTap {
             tap_desc.setMuteBehavior(CATapMuteBehavior::Unmuted);
 
             let mut tap_id: AudioObjectID = 0;
-            let status = AudioHardwareCreateProcessTap(&tap_desc, &mut tap_id);
+            let status = AudioHardwareCreateProcessTap(Some(&tap_desc), &mut tap_id);
             if status != 0 {
                 bail!("AudioHardwareCreateProcessTap failed with OSStatus {status}");
             }
@@ -128,12 +128,11 @@ impl SystemAudioTap {
             let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
             let val_refs: Vec<&objc2::runtime::AnyObject> = vals.iter().map(|v| &**v).collect();
             let dict = NSDictionary::from_slices(&key_refs, &val_refs);
+            let cf_dict: &CFDictionary = std::mem::transmute(&*dict);
 
             let mut aggregate_id: AudioObjectID = 0;
-            let status = AudioHardwareCreateAggregateDevice(
-                Retained::as_ptr(&dict) as *const _,
-                &mut aggregate_id,
-            );
+            let status =
+                AudioHardwareCreateAggregateDevice(cf_dict, NonNull::from(&mut aggregate_id));
             if status != 0 {
                 AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioHardwareCreateAggregateDevice failed with OSStatus {status}");
@@ -150,7 +149,7 @@ impl SystemAudioTap {
                 aggregate_id,
                 Some(tap_io_proc),
                 callback_state as *mut c_void,
-                &mut io_proc_id,
+                NonNull::from(&mut io_proc_id),
             );
             if status != 0 {
                 let _ = Box::from_raw(callback_state);
@@ -204,7 +203,7 @@ unsafe fn get_default_output_device() -> Result<AudioObjectID> {
     let mut device_id: AudioObjectID = 0;
     let mut size = std::mem::size_of::<AudioObjectID>() as u32;
     let status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
+        kAudioObjectSystemObject as u32,
         NonNull::from(&addr),
         0,
         ptr::null(),

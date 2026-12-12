@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
     let mut mono_accum = Vec::with_capacity(chunk_frames * 2);
     let mut utterance_buf: Vec<f32> = Vec::with_capacity(MAX_UTTERANCE_SAMPLES);
     let mut stream_pending_buf: Vec<f32> = Vec::with_capacity(STREAM_PUSH_SAMPLES * 2);
+    let mut streaming_utterance = false;
 
     let mut active_utterance_id: Option<u64> = None;
     let mut utterance_start_sec: f64 = 0.0;
@@ -116,24 +117,31 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
                 let id = NEXT_UTTERANCE_ID.fetch_add(1, Ordering::Relaxed);
                 active_utterance_id = Some(id);
                 utterance_start_sec = cfg.session_epoch.elapsed().as_secs_f64();
+                let (response_tx, response_rx) = mpsc::channel();
                 let _ = cfg.tx.send(TranscriberCmd::StreamStart {
                     utterance_id: id,
                     source: cfg.source,
                     session_start_sec: utterance_start_sec,
+                    response: response_tx,
                 });
+                streaming_utterance = response_rx.recv().unwrap_or(false);
             }
             utterance_buf.extend_from_slice(&resampled);
-            stream_pending_buf.extend_from_slice(&resampled);
+            if streaming_utterance {
+                stream_pending_buf.extend_from_slice(&resampled);
+            }
         } else if active_utterance_id.is_some() {
             silence_frames += 1;
             utterance_buf.extend_from_slice(&resampled);
-            stream_pending_buf.extend_from_slice(&resampled);
+            if streaming_utterance {
+                stream_pending_buf.extend_from_slice(&resampled);
+            }
         }
 
         // Push incremental ~240 ms chunks to Whistle stream for real-time commits
-        if let Some(id) = active_utterance_id {
+        if let Some(id) = active_utterance_id.filter(|_| streaming_utterance) {
             if stream_pending_buf.len() >= STREAM_PUSH_SAMPLES {
-                let chunk = std::mem::take(&mut stream_pending_buf);
+                let chunk: Vec<f32> = stream_pending_buf.drain(..STREAM_PUSH_SAMPLES).collect();
                 let _ = cfg.tx.send(TranscriberCmd::StreamPush {
                     utterance_id: id,
                     pcm: chunk,
@@ -152,6 +160,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
                 &mut utterance_buf,
                 &mut stream_pending_buf,
                 &mut silence_frames,
+                &mut streaming_utterance,
             );
         }
     }
@@ -165,6 +174,7 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
             &mut utterance_buf,
             &mut stream_pending_buf,
             &mut silence_frames,
+            &mut streaming_utterance,
         );
     }
 
@@ -179,22 +189,41 @@ fn flush_utterance(
     utterance_buf: &mut Vec<f32>,
     stream_pending_buf: &mut Vec<f32>,
     silence_frames: &mut usize,
+    streaming_utterance: &mut bool,
 ) {
     if let Some(id) = active_utterance_id.take() {
         let end_sec = cfg.session_epoch.elapsed().as_secs_f64();
         let full_pcm = std::mem::take(utterance_buf);
-        stream_pending_buf.clear();
+        // Send the final short tail before the finish marker.
+        if *streaming_utterance && !stream_pending_buf.is_empty() {
+            let _ = cfg.tx.send(TranscriberCmd::StreamPush {
+                utterance_id: id,
+                pcm: std::mem::take(stream_pending_buf),
+            });
+        }
         *silence_frames = 0;
 
         if full_pcm.len() >= MIN_UTTERANCE_SAMPLES {
-            let _ = cfg.tx.send(TranscriberCmd::StreamFinish {
-                utterance_id: id,
-                source: cfg.source,
-                session_start_sec: utterance_start_sec,
-                session_end_sec: end_sec,
-                full_pcm,
-            });
+            let cmd = if *streaming_utterance {
+                TranscriberCmd::StreamFinish {
+                    utterance_id: id,
+                    source: cfg.source,
+                    session_start_sec: utterance_start_sec,
+                    session_end_sec: end_sec,
+                    full_pcm,
+                }
+            } else {
+                TranscriberCmd::BatchTranscribe {
+                    source: cfg.source,
+                    session_start_sec: utterance_start_sec,
+                    session_end_sec: end_sec,
+                    full_pcm,
+                }
+            };
+            let _ = cfg.tx.send(cmd);
         }
+        stream_pending_buf.clear();
+        *streaming_utterance = false;
     }
 }
 
