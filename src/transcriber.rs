@@ -224,8 +224,12 @@ impl Drop for WhistleActor {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = self.tx.send(TranscriberCmd::Shutdown);
-            if handle.join().is_err() {
-                tracing::error!("Whistle actor thread panicked during drop");
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(error = %error, "Whistle actor failed during drop");
+                }
+                Err(_) => tracing::error!("Whistle actor thread panicked during drop"),
             }
         }
     }
