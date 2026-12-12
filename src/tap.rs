@@ -1,0 +1,263 @@
+use anyhow::{bail, Result};
+use objc2::rc::Retained;
+use objc2::{msg_send, AnyThread};
+use objc2_core_audio::{
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyNominalSampleRate,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID,
+    AudioDeviceStart, AudioDeviceStop, AudioHardwareCreateAggregateDevice,
+    AudioHardwareCreateProcessTap, AudioHardwareDestroyAggregateDevice,
+    AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData,
+    AudioObjectID, AudioObjectPropertyAddress, CATapDescription, CATapMuteBehavior,
+};
+use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
+use objc2_core_foundation::CFString;
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
+use rtrb::Producer;
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+// Core Audio Aggregate Device dictionary keys (AudioHardware.h)
+const AGGREGATE_NAME_KEY: &str = "name";
+const AGGREGATE_UID_KEY: &str = "uid";
+const AGGREGATE_MAIN_SUBDEVICE_KEY: &str = "subdevices";
+const AGGREGATE_TAP_LIST_KEY: &str = "taps";
+const AGGREGATE_IS_PRIVATE_KEY: &str = "private";
+const AGGREGATE_TAP_AUTO_START_KEY: &str = "tapautostart";
+
+struct TapCallbackState {
+    producer: Producer<f32>,
+    dropped_samples: Arc<AtomicU64>,
+}
+
+/// Real-time Core Audio HAL callback.
+///
+/// INVARIANT: Must never allocate, acquire locks, perform disk/network I/O, or panic.
+/// Deadline is ~10.67 ms for 512 frames @ 48 kHz; missing deadlines causes `coreaudiod`
+/// to silently zero-fill buffers.
+unsafe extern "C-unwind" fn tap_io_proc(
+    _in_device: AudioObjectID,
+    _in_now: NonNull<AudioTimeStamp>,
+    in_input_data: NonNull<AudioBufferList>,
+    _in_input_time: NonNull<AudioTimeStamp>,
+    _out_output_data: NonNull<AudioBufferList>,
+    _in_output_time: NonNull<AudioTimeStamp>,
+    in_client_data: *mut c_void,
+) -> i32 {
+    if in_client_data.is_null() {
+        return 0;
+    }
+    let state = &mut *(in_client_data as *mut TapCallbackState);
+    let abl = in_input_data.as_ref();
+
+    let num_buffers = abl.mNumberBuffers as usize;
+    let buffers = std::slice::from_raw_parts(abl.mBuffers.as_ptr(), num_buffers);
+    for buf in buffers {
+        if buf.mData.is_null() || buf.mDataByteSize == 0 {
+            continue;
+        }
+        let float_count = (buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
+        let samples = std::slice::from_raw_parts(buf.mData as *const f32, float_count);
+        let written = state.producer.push_slice(samples);
+        if written < samples.len() {
+            state
+                .dropped_samples
+                .fetch_add((samples.len() - written) as u64, Ordering::Relaxed);
+        }
+    }
+    0
+}
+
+pub struct SystemAudioTap {
+    tap_id: AudioObjectID,
+    aggregate_id: AudioObjectID,
+    io_proc_id: AudioDeviceIOProcID,
+    callback_state: *mut TapCallbackState,
+    pub sample_rate: f64,
+    pub dropped_samples: Arc<AtomicU64>,
+}
+
+impl SystemAudioTap {
+    /// Creates an unmuted global Core Audio Process Tap (macOS 14.2+) bound to a private
+    /// `AudioAggregateDevice` so outbound headphone/Bluetooth audio is captured pre-codec.
+    pub fn start(producer: Producer<f32>) -> Result<Self> {
+        unsafe {
+            let empty_excludes = NSArray::<NSNumber>::new();
+            let tap_desc: Retained<CATapDescription> = msg_send![
+                CATapDescription::alloc(),
+                initStereoGlobalTapButExcludeProcesses: &*empty_excludes
+            ];
+            let tap_uuid = NSUUID::new();
+            tap_desc.setUUID(&tap_uuid);
+            tap_desc.setMuteBehavior(CATapMuteBehavior::Unmuted);
+
+            let mut tap_id: AudioObjectID = 0;
+            let status = AudioHardwareCreateProcessTap(&tap_desc, &mut tap_id);
+            if status != 0 {
+                bail!("AudioHardwareCreateProcessTap failed with OSStatus {status}");
+            }
+
+            let default_out_id = get_default_output_device()?;
+            let output_uid = get_device_uid(default_out_id)?;
+            let sample_rate = get_device_sample_rate(default_out_id)?;
+
+            let tap_uuid_str = tap_uuid.UUIDString();
+            let tap_list = NSArray::from_retained_slice(&[tap_uuid_str]);
+            let agg_uid = NSUUID::new().UUIDString();
+            let agg_name = NSString::from_str("bt-whistle-private-tap");
+
+            let keys = [
+                NSString::from_str(AGGREGATE_NAME_KEY),
+                NSString::from_str(AGGREGATE_UID_KEY),
+                NSString::from_str(AGGREGATE_MAIN_SUBDEVICE_KEY),
+                NSString::from_str(AGGREGATE_TAP_LIST_KEY),
+                NSString::from_str(AGGREGATE_IS_PRIVATE_KEY),
+                NSString::from_str(AGGREGATE_TAP_AUTO_START_KEY),
+            ];
+            let vals: [Retained<objc2::runtime::AnyObject>; 6] = [
+                Retained::cast_unchecked(agg_name),
+                Retained::cast_unchecked(agg_uid),
+                Retained::cast_unchecked(output_uid),
+                Retained::cast_unchecked(tap_list),
+                Retained::cast_unchecked(NSNumber::new_bool(true)),
+                Retained::cast_unchecked(NSNumber::new_bool(true)),
+            ];
+            let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+            let val_refs: Vec<&objc2::runtime::AnyObject> = vals.iter().map(|v| &**v).collect();
+            let dict = NSDictionary::from_slices(&key_refs, &val_refs);
+
+            let mut aggregate_id: AudioObjectID = 0;
+            let status = AudioHardwareCreateAggregateDevice(
+                Retained::as_ptr(&dict) as *const _,
+                &mut aggregate_id,
+            );
+            if status != 0 {
+                AudioHardwareDestroyProcessTap(tap_id);
+                bail!("AudioHardwareCreateAggregateDevice failed with OSStatus {status}");
+            }
+
+            let dropped_samples = Arc::new(AtomicU64::new(0));
+            let callback_state = Box::into_raw(Box::new(TapCallbackState {
+                producer,
+                dropped_samples: Arc::clone(&dropped_samples),
+            }));
+
+            let mut io_proc_id: AudioDeviceIOProcID = None;
+            let status = AudioDeviceCreateIOProcID(
+                aggregate_id,
+                Some(tap_io_proc),
+                callback_state as *mut c_void,
+                &mut io_proc_id,
+            );
+            if status != 0 {
+                let _ = Box::from_raw(callback_state);
+                AudioHardwareDestroyAggregateDevice(aggregate_id);
+                AudioHardwareDestroyProcessTap(tap_id);
+                bail!("AudioDeviceCreateIOProcID failed with OSStatus {status}");
+            }
+
+            let status = AudioDeviceStart(aggregate_id, io_proc_id);
+            if status != 0 {
+                AudioDeviceDestroyIOProcID(aggregate_id, io_proc_id);
+                let _ = Box::from_raw(callback_state);
+                AudioHardwareDestroyAggregateDevice(aggregate_id);
+                AudioHardwareDestroyProcessTap(tap_id);
+                bail!("AudioDeviceStart failed with OSStatus {status}");
+            }
+
+            Ok(Self {
+                tap_id,
+                aggregate_id,
+                io_proc_id,
+                callback_state,
+                sample_rate,
+                dropped_samples,
+            })
+        }
+    }
+}
+
+impl Drop for SystemAudioTap {
+    fn drop(&mut self) {
+        // Core Audio HAL requires strict teardown ordering: Stop -> DestroyIOProc -> DestroyAgg -> DestroyTap
+        unsafe {
+            AudioDeviceStop(self.aggregate_id, self.io_proc_id);
+            AudioDeviceDestroyIOProcID(self.aggregate_id, self.io_proc_id);
+            AudioHardwareDestroyAggregateDevice(self.aggregate_id);
+            AudioHardwareDestroyProcessTap(self.tap_id);
+            if !self.callback_state.is_null() {
+                drop(Box::from_raw(self.callback_state));
+            }
+        }
+    }
+}
+
+unsafe fn get_default_output_device() -> Result<AudioObjectID> {
+    let addr = AudioObjectPropertyAddress {
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut device_id: AudioObjectID = 0;
+    let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+    let status = AudioObjectGetPropertyData(
+        kAudioObjectSystemObject,
+        NonNull::from(&addr),
+        0,
+        ptr::null(),
+        NonNull::from(&mut size),
+        NonNull::new_unchecked(&mut device_id as *mut _ as *mut c_void),
+    );
+    if status != 0 {
+        bail!("Failed to query default output device: OSStatus {status}");
+    }
+    Ok(device_id)
+}
+
+unsafe fn get_device_uid(device_id: AudioObjectID) -> Result<Retained<NSString>> {
+    let addr = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyDeviceUID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut uid_cf: *const CFString = ptr::null();
+    let mut size = std::mem::size_of::<*const CFString>() as u32;
+    let status = AudioObjectGetPropertyData(
+        device_id,
+        NonNull::from(&addr),
+        0,
+        ptr::null(),
+        NonNull::from(&mut size),
+        NonNull::new_unchecked(&mut uid_cf as *mut _ as *mut c_void),
+    );
+    if status != 0 || uid_cf.is_null() {
+        bail!("Failed to query output device UID: OSStatus {status}");
+    }
+    let ns_str: Retained<NSString> = Retained::from_raw(uid_cf as *mut NSString).unwrap();
+    Ok(ns_str)
+}
+
+unsafe fn get_device_sample_rate(device_id: AudioObjectID) -> Result<f64> {
+    let addr = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyNominalSampleRate,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut rate: f64 = 48_000.0;
+    let mut size = std::mem::size_of::<f64>() as u32;
+    let status = AudioObjectGetPropertyData(
+        device_id,
+        NonNull::from(&addr),
+        0,
+        ptr::null(),
+        NonNull::from(&mut size),
+        NonNull::new_unchecked(&mut rate as *mut _ as *mut c_void),
+    );
+    if status != 0 {
+        bail!("Failed to query nominal sample rate: OSStatus {status}");
+    }
+    Ok(rate)
+}

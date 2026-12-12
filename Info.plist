@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.origolabs.bt-whistle-scribe</string>
+    <key>CFBundleName</key>
+    <string>bt-whistle-scribe</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>bt-whistle-scribe captures your Bluetooth or built-in microphone input for local on-device dictation.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>bt-whistle-scribe taps outbound system/headphone audio via Core Audio Process Tap to transcribe remote call participants locally.</string>
+</dict>
+</plist>
