@@ -1,5 +1,5 @@
 use anyhow::Result;
-use cactus_rs::whistle::{Weights, Whistle};
+use cactus_rs::whistle::{Language, TranscribeOptions, Weights, Whistle};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
@@ -96,12 +96,21 @@ impl WhistleActor {
         weights_path: Option<&Path>,
         jsonl_path: &Path,
         print_partials: bool,
+        language: Option<Language>,
     ) -> Result<Self> {
+        eprintln!("[TRACE] Loading Whistle weights");
         let weights = match weights_path {
             Some(p) => Weights::from_file(p)?,
             None => Weights::fetch()?,
         };
-        let whistle = Whistle::builder(weights).build()?;
+        eprintln!(
+            "[TRACE] Whistle weights loaded ({} bytes); building engine",
+            weights.len()
+        );
+        let whistle = Whistle::builder(weights)
+            .options(TranscribeOptions::new().with_language(language))
+            .build()?;
+        eprintln!("[TRACE] Whistle engine built");
 
         let jsonl_file = OpenOptions::new()
             .create(true)
@@ -113,6 +122,7 @@ impl WhistleActor {
         let handle = thread::Builder::new()
             .name("whistle-inference-actor".into())
             .spawn(move || run_actor(whistle, rx, writer, print_partials))?;
+        eprintln!("[TRACE] Whistle actor thread started");
 
         Ok(Self {
             tx,

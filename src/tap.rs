@@ -85,6 +85,7 @@ impl SystemAudioTap {
     /// `AudioAggregateDevice` so outbound headphone/Bluetooth audio is captured pre-codec.
     pub fn start(producer: Producer<f32>) -> Result<Self> {
         unsafe {
+            eprintln!("[TRACE] Creating Core Audio tap description");
             let empty_excludes = NSArray::<NSNumber>::new();
             let tap_desc: Retained<CATapDescription> = msg_send![
                 CATapDescription::alloc(),
@@ -99,10 +100,16 @@ impl SystemAudioTap {
             if status != 0 {
                 bail!("AudioHardwareCreateProcessTap failed with OSStatus {status}");
             }
+            eprintln!("[TRACE] Core Audio process tap created (id {tap_id})");
 
+            eprintln!("[TRACE] Querying default output device");
             let default_out_id = get_default_output_device()?;
+            eprintln!(
+                "[TRACE] Default output device id {default_out_id}; querying UID and sample rate"
+            );
             let output_uid = get_device_uid(default_out_id)?;
             let sample_rate = get_device_sample_rate(default_out_id)?;
+            eprintln!("[TRACE] Output device UID and sample rate obtained ({sample_rate} Hz)");
 
             let tap_uuid_str = tap_uuid.UUIDString();
             let tap_list = NSArray::from_retained_slice(&[tap_uuid_str]);
@@ -137,6 +144,7 @@ impl SystemAudioTap {
                 AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioHardwareCreateAggregateDevice failed with OSStatus {status}");
             }
+            eprintln!("[TRACE] Core Audio aggregate device created (id {aggregate_id})");
 
             let dropped_samples = Arc::new(AtomicU64::new(0));
             let callback_state = Box::into_raw(Box::new(TapCallbackState {
@@ -157,6 +165,7 @@ impl SystemAudioTap {
                 AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioDeviceCreateIOProcID failed with OSStatus {status}");
             }
+            eprintln!("[TRACE] Core Audio IO proc created");
 
             let status = AudioDeviceStart(aggregate_id, io_proc_id);
             if status != 0 {
@@ -166,6 +175,7 @@ impl SystemAudioTap {
                 AudioHardwareDestroyProcessTap(tap_id);
                 bail!("AudioDeviceStart failed with OSStatus {status}");
             }
+            eprintln!("[TRACE] Core Audio aggregate device started");
 
             Ok(Self {
                 tap_id,

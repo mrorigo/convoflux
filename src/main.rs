@@ -3,6 +3,7 @@ mod tap;
 mod transcriber;
 
 use anyhow::{Context, Result};
+use cactus_rs::whistle::Language;
 use capture::{run_capture_pipeline, StreamPipelineConfig};
 use chrono::Utc;
 use clap::Parser;
@@ -27,6 +28,10 @@ struct Cli {
     #[arg(long)]
     weights: Option<PathBuf>,
 
+    /// Pin transcription to one language (en, de, fr, es, it, nl, pl). Defaults to auto detection.
+    #[arg(long, value_name = "CODE")]
+    lang: Option<Language>,
+
     /// Output directory root for WAV recordings and word-timestamped JSONL transcripts
     #[arg(long, default_value = "recordings")]
     out_dir: PathBuf,
@@ -50,13 +55,20 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    eprintln!("[TRACE] Starting Whistle actor and loading model weights");
 
     let session_stamp = Utc::now().format("%Y%m%d_%H%M%S");
     let session_dir = cli.out_dir.join(format!("session_{session_stamp}"));
     fs::create_dir_all(&session_dir)?;
 
     let jsonl_path = session_dir.join("transcript.jsonl");
-    let actor = WhistleActor::spawn(cli.weights.as_deref(), &jsonl_path, cli.show_partials)?;
+    let actor = WhistleActor::spawn(
+        cli.weights.as_deref(),
+        &jsonl_path,
+        cli.show_partials,
+        cli.lang,
+    )?;
+    eprintln!("[TRACE] Whistle actor ready");
     let tx = actor.sender();
 
     let running = Arc::new(AtomicBool::new(true));
@@ -70,8 +82,10 @@ fn main() -> Result<()> {
 
     // --- Channel 1: Outbound System / Bluetooth Headphone Audio ([REMOTE]) ---
     let sys_tap = if !cli.no_remote_tap {
+        eprintln!("[TRACE] Creating REMOTE Core Audio process tap");
         let (tap_prod, tap_cons) = RingBuffer::<f32>::new(48_000 * 4 * 2);
         let tap = SystemAudioTap::start(tap_prod)?;
+        eprintln!("[TRACE] REMOTE Core Audio process tap created");
         let tap_rate = tap.sample_rate as usize;
         let dropped = Arc::clone(&tap.dropped_samples);
         let report_running = Arc::clone(&running);
@@ -108,14 +122,20 @@ fn main() -> Result<()> {
         );
         Some(tap)
     } else {
+        eprintln!("[TRACE] REMOTE tap disabled by --no-remote-tap");
         None
     };
 
     // --- Channel 2: Active Bluetooth or Built-in Microphone ([LOCAL]) ---
+    eprintln!("[TRACE] Initializing CPAL default host");
     let host = cpal::default_host();
+    eprintln!("[TRACE] Selecting input microphone");
     let mic_device = select_input_device(&host, cli.mic_name.as_deref())?;
+    eprintln!("[TRACE] Microphone selected");
     let mic_label = mic_device.name().unwrap_or_else(|_| "unknown".into());
+    eprintln!("[TRACE] Querying default microphone input configuration");
     let mic_config = mic_device.default_input_config()?;
+    eprintln!("[TRACE] Microphone input configuration available");
     let mic_rate = mic_config.sample_rate().0 as usize;
     let mic_channels = mic_config.channels() as usize;
 
@@ -125,6 +145,7 @@ fn main() -> Result<()> {
     );
 
     let (mut mic_prod, mic_cons) = RingBuffer::<f32>::new(48_000 * 4);
+    eprintln!("[TRACE] Building microphone input stream");
     let mic_stream = mic_device.build_input_stream(
         &mic_config.into(),
         move |data: &[f32], _| {
@@ -133,7 +154,9 @@ fn main() -> Result<()> {
         |err| eprintln!("[ERROR] [LOCAL] Audio stream error: {err}"),
         None,
     )?;
+    eprintln!("[TRACE] Starting microphone input stream");
     mic_stream.play()?;
+    eprintln!("[TRACE] Microphone input stream started");
 
     let local_cfg = StreamPipelineConfig {
         source: SpeakerSource::Local,
