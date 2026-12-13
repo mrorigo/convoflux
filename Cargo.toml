@@ -1,6 +1,6 @@
 [package]
 name = "bt-whistle-scribe"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Dual-stream macOS Bluetooth audio tap & real-time attributed transcription using cactus-rs (Whistle)"
 build = "build.rs"

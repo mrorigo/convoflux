@@ -1,10 +1,7 @@
-mod capture;
-mod capture_manager;
 mod subtitles;
-mod tap;
 
 use anyhow::Result;
-use capture_manager::{CaptureConfig, CaptureManager};
+use bt_whistle_scribe::{CaptureConfig, CaptureManager};
 use clap::{Parser, ValueEnum};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};

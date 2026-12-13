@@ -65,7 +65,57 @@ The WAVs, when enabled, are 16 kHz, 16-bit mono. Use test speech you have permis
 
 ## Build an agent integration
 
-Rust developers can integrate [`whistle-scribe-core`](crates/whistle-scribe-core/README.md), the capture-independent library in this repository. It accepts caller-provided audio, serializes work through one Whistle engine, and emits typed partial and final transcript events with track IDs and media timestamps. It does not open audio devices or write files, so your application can connect its own meeting, video, or agent pipeline.
+There are two Rust APIs, depending on who owns audio capture:
+
+- [`bt-whistle-scribe`](#capture-mac-audio-and-transcribe) captures the Mac microphone and optional system playback, then emits typed transcript events. This capture API is currently macOS-only and is not published to crates.io.
+- [`whistle-scribe-core`](crates/whistle-scribe-core/README.md) accepts caller-provided audio and emits the same event types. Use it when your application already owns audio capture, for example from a video or meeting pipeline.
+
+### Capture Mac audio and transcribe
+
+Add the repository as a path dependency:
+
+```toml
+[dependencies]
+bt-whistle-scribe = { path = "../whistle-scribe" }
+whistle-scribe-core = { path = "../whistle-scribe/crates/whistle-scribe-core" }
+```
+
+Then start a manager, drain its event queue continuously, and stop it from your application's control flow:
+
+```rust,no_run
+use std::{path::PathBuf, time::Duration};
+use bt_whistle_scribe::{CaptureConfig, CaptureManager};
+use whistle_scribe_core::{ModelSource, SessionConfig, TranscriptionEvent};
+
+let session = SessionConfig::builder()
+    .model_source(ModelSource::DownloadIfMissing)
+    .build()?;
+let mut capture = CaptureManager::new(session)?;
+capture.start_recording(CaptureConfig {
+    output_directory: PathBuf::from("recordings/meeting"),
+    save_wav: false,
+    capture_remote: true,
+    microphone_name: None,
+    vad_threshold: 0.012,
+})?;
+
+for _ in 0..300 {
+    if let Some(event) = capture.recv_event_timeout(Duration::from_millis(100))? {
+        if let TranscriptionEvent::Final(record) = event {
+            println!("[{}] {}", record.track_id, record.text);
+        }
+    }
+}
+capture.stop_recording()?;
+capture.shutdown()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Use `capture.stop_handle()?.request_stop()` from a signal handler or another thread, then call `stop_recording()` on the control thread to drain audio and transcription work. Drain transcript events during long sessions to avoid backpressure. The audio callbacks do not perform transcription or file I/O.
+
+### Transcribe application-provided audio
+
+Use [`whistle-scribe-core`](crates/whistle-scribe-core/README.md), the capture-independent library. It accepts caller-provided audio, serializes work through one Whistle engine, and emits typed partial and final transcript events with track IDs and media timestamps. It does not open audio devices or write files, so your application can connect its own meeting, video, or agent pipeline.
 
 Start with the [crate API guide](crates/whistle-scribe-core/README.md) and public types in [`crates/whistle-scribe-core/src/lib.rs`](crates/whistle-scribe-core/src/lib.rs). The crate is not published to crates.io yet; for now, clone this repository and use a local path dependency:
 
