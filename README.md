@@ -1,25 +1,34 @@
 # bt-whistle-scribe beta
 
-Record your microphone and Mac playback as separate channels and transcribe both on your Mac with Whistle. The console labels your microphone `LOCAL` and system playback `REMOTE`. Transcription runs locally. The first build and first launch may need internet access to download the engine and model weights.
+## Keep your agent in the loop on calls
 
-## Set up
+Capture your microphone and Mac playback as separate channels, then transcribe both locally with Whistle. `LOCAL` is your microphone; `REMOTE` is system playback. The resulting timestamped transcripts and subtitles can feed an agent workflow, meeting notes, or video tools.
 
-Use an Apple Silicon Mac running macOS 14.2 or later, with Rust and Cargo installed. Run the beta from **Terminal.app**. A launch attributed to VS Code has stalled during microphone setup on the development Mac.
+The binary does not connect to an agent or send it audio. It saves files locally, which your agent or automation can consume. Rust developers can use the library API to build a tighter integration and receive transcript events directly.
 
-From a clean checkout, build once from the repository root. This embeds the microphone and system audio permission descriptions in the app binary.
+Transcription runs on your Mac. The first run downloads model weights and needs internet access. Audio recordings and transcripts stay local unless you choose to share or process them elsewhere.
+
+## Install the beta
+
+Use an Apple Silicon Mac running macOS 14.2 or later. Rust and Cargo are not required to run a release binary. Download the latest release from [GitHub Releases](https://github.com/mrorigo/whistle-scribe/releases/latest), or use Terminal:
 
 ```sh
-cargo build --release --locked
+curl -L -o bt-whistle-scribe-macos-arm64.tar.gz \
+  https://github.com/mrorigo/whistle-scribe/releases/latest/download/bt-whistle-scribe-macos-arm64.tar.gz
+tar -xzf bt-whistle-scribe-macos-arm64.tar.gz
+cd bt-whistle-scribe-macos-arm64
 ```
 
-When prompted, allow microphone access. For the playback test, also allow system audio recording. If a prompt was dismissed, check **System Settings → Privacy & Security → Microphone** and **Screen & System Audio Recording**, then relaunch.
+Run the beta from **Terminal.app**. When prompted, allow microphone access. For system playback capture, also allow **Screen & System Audio Recording**. If a prompt was dismissed, check **System Settings → Privacy & Security → Microphone** and **Screen & System Audio Recording**, then relaunch.
+
+The beta binary is not signed or notarized yet, so macOS may show a security warning. Only run a binary you downloaded from the project’s GitHub Releases page and trust.
 
 ## Run the smoke tests
 
 **1. Microphone only**
 
 ```sh
-./target/release/bt-whistle-scribe --no-remote-tap --lang en
+./bt-whistle-scribe --no-remote-tap --lang en
 ```
 
 Wait for `[READY]`. Speak a few English sentences, pause between them, and look for `[LOCAL]` text. After each pause, check that the final summary includes word times. Press Ctrl+C and wait for `[DONE]`.
@@ -27,7 +36,7 @@ Wait for `[READY]`. Speak a few English sentences, pause between them, and look 
 **2. Microphone and system playback**
 
 ```sh
-./target/release/bt-whistle-scribe --lang en
+./bt-whistle-scribe --lang en
 ```
 
 Once you see `[READY]`, speak a sentence, pause, then play a separate spoken clip on the Mac. Use headphones if available so the mic doesn't also pick up the clip. Check for your speech under `[LOCAL]` and playback under `[REMOTE]`. Try overlapping them once and check that both utterances appear in the final transcript. Stop with Ctrl+C and confirm the output files open.
@@ -54,13 +63,20 @@ The console prints the session directory, usually `recordings/session_YYYYMMDD_H
 
 The WAVs, when enabled, are 16 kHz, 16-bit mono. Use test speech you have permission to record. Recordings and transcripts may contain private content. Review them before sharing.
 
-## Use the transcription library
+## Build an agent integration
 
-The workspace also contains `whistle-scribe-core`. It accepts caller-provided audio and emits
-typed events; it does not open devices, install signal handlers, write files, or print to the
-terminal. Complete utterances may use interleaved `f32` audio from 8–192 kHz and 1–8 channels.
-Live utterances can use `UtteranceStream::push_pcm_16khz_mono` for incremental commits. Each
-utterance is limited to 30 seconds; split longer media at known boundaries.
+Rust developers can integrate [`whistle-scribe-core`](crates/whistle-scribe-core/README.md), the capture-independent library in this repository. It accepts caller-provided audio, serializes work through one Whistle engine, and emits typed partial and final transcript events with track IDs and media timestamps. It does not open audio devices or write files, so your application can connect its own meeting, video, or agent pipeline.
+
+Start with the [crate API guide](crates/whistle-scribe-core/README.md) and public types in [`crates/whistle-scribe-core/src/lib.rs`](crates/whistle-scribe-core/src/lib.rs). The crate is not published to crates.io yet; for now, clone this repository and use a local path dependency:
+
+```toml
+[dependencies]
+whistle-scribe-core = { path = "../whistle-scribe/crates/whistle-scribe-core" }
+```
+
+Generate the API reference locally with `cargo doc -p whistle-scribe-core --open`.
+
+For end-to-end live integrations, pass audio from an application worker thread and consume `TranscriptionEvent`s continuously. The binary’s `--save jsonl,vtt,srt` outputs are a simple file-based handoff for agents that watch session directories.
 
 ```rust,no_run
 use std::path::PathBuf;
