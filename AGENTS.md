@@ -26,9 +26,11 @@ Agents modifying this codebase MUST preserve these four runtime invariants:
 | File | Responsibility |
 | :--- | :--- |
 | `src/main.rs` | CLI parsing (`clap`), session output handling, `Ctrl+C` signal handling, and orchestration through `CaptureManager`. |
+| `src/mcp.rs` | Stdio MCP server, tool schemas, capture-control thread, and bounded cursor-addressable transcript event history. MCP protocol output uses stdout; logs use stderr. |
 | `src/capture_manager.rs` | Reusable microphone/system-audio start/stop lifecycle, device selection, capture worker ownership, and ordered transcription-event draining. |
 | `src/tap.rs` | `objc2-core-audio` FFI wrapper for `CATapDescription` + private `AudioAggregateDevice` (`SystemAudioTap`). |
-| `src/capture.rs` | CLI SPSC consumer thread: downmix, `rubato` resampling (native rate -> 16 kHz), WAV archiving, RMS + hangover VAD, and submission through the public session client. |
+| `src/capture.rs` | SPSC consumer thread used by the capture library: downmix, `rubato` resampling (native rate -> 16 kHz), optional WAV archiving, RMS + hangover VAD, and submission through the public session client. |
+| `src/lib.rs` | Public macOS capture library exports, including `CaptureManager`, `CaptureConfig`, and `CaptureInfo`. |
 | `crates/whistle-scribe-core/src/lib.rs` | Public capture-independent API, audio types, model configuration, transcript records, and events. |
 | `crates/whistle-scribe-core/src/session.rs` | Single process-wide Whistle worker, batch normalization, streaming utterance handles, and event delivery. |
 
@@ -55,8 +57,8 @@ When continuing development in Antigravity, prioritize these modular extensions:
 2. **Bluetooth Device Hot-Swap Listener (`src/tap.rs` & `src/capture.rs`):**
    - Register `AudioObjectAddPropertyListener` on `kAudioHardwarePropertyDefaultOutputDevice` and `kAudioHardwarePropertyDefaultInputDevice`.
    - When AirPods connect or disconnect mid-call, gracefully rebuild `SystemAudioTap` and reinitialize `rubato::SincFixedIn` if the nominal sample rate changes (e.g., 48 kHz A2DP <-> 16 kHz HFP).
-3. **Keyword Biasing & Language Pinning (`crates/whistle-scribe-core/src/session.rs` and `src/main.rs`):**
-   - Expose `cactus_rs::whistle::TranscribeOptions` and `Language` (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) via CLI flags (`--lang`, `--keywords`) to improve domain-specific technical term recognition.
+3. **Keyword Biasing (`crates/whistle-scribe-core/src/session.rs`):**
+   - Add keyword biasing through `cactus_rs::whistle::TranscribeOptions` to improve domain-specific term recognition. Language pinning is already available through `--lang` for `en`, `de`, `fr`, `es`, `it`, `nl`, and `pl`.
 4. **Silero / Neural VAD Upgrade (`src/capture.rs`):**
    - Replace fixed RMS threshold (`vad_rms_threshold`) with an adaptive noise-floor estimator or lightweight neural VAD so low-volume Bluetooth HFP mic frames do not clip word onsets.
 5. **Local Action Routing with `cactus_rs::needle::Needle` (`crates/whistle-scribe-core/src/session.rs`):**

@@ -19,6 +19,7 @@
 //!     .model_source(ModelSource::Local(PathBuf::from("whistle.cact")))
 //!     .build()?;
 //! let mut session = TranscriptionSession::start(config)?;
+//! // Replace the zero-filled samples with real audio; silence normally has no transcript.
 //! let samples = vec![0.0_f32; 48_000];
 //! let format = AudioFormat::new(48_000, 1)?;
 //! let audio = AudioBuffer::new(format, &samples)?;

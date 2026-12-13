@@ -1,3 +1,4 @@
+mod mcp;
 mod subtitles;
 
 use anyhow::Result;
@@ -53,6 +54,10 @@ struct Cli {
     /// RMS energy threshold for speech activity detection
     #[arg(long, default_value_t = 0.012)]
     vad_threshold: f32,
+
+    /// Run as a stdio Model Context Protocol server
+    #[arg(long)]
+    mcp: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -64,12 +69,28 @@ enum OutputFormat {
     None,
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    if cli.mcp {
+        return mcp::run_stdio(mcp::McpOptions {
+            weights: cli.weights,
+            language: cli.lang,
+            capture_remote: !cli.no_remote_tap,
+            microphone_name: cli.mic_name,
+            vad_threshold: cli.vad_threshold,
+        })
+        .await;
+    }
+    run_cli(cli)
+}
+
+fn run_cli(cli: Cli) -> Result<()> {
     tracing::debug!("Starting capture manager and loading model weights");
 
     let session_stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");

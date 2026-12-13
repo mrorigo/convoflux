@@ -41,3 +41,6 @@ session.shutdown()?;
 Only one session can own the Whistle engine in a process. Submission and event queues are bounded;
 drain events during long sessions, and submit audio from worker threads rather than real-time
 device callbacks. One utterance is limited to 30 seconds; split longer media into segments.
+
+The zero-filled samples above demonstrate the buffer shape only. Replace them with real audio;
+silence normally produces no useful transcript.

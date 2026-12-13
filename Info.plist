@@ -7,9 +7,9 @@
     <key>CFBundleName</key>
     <string>bt-whistle-scribe</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>0.1.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.1.2</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>bt-whistle-scribe captures your Bluetooth or built-in microphone input for local on-device dictation.</string>
     <key>NSAudioCaptureUsageDescription</key>

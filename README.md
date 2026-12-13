@@ -4,7 +4,9 @@
 
 Capture your microphone and Mac playback as separate channels, then transcribe both locally with Whistle. `LOCAL` is your microphone; `REMOTE` is system playback. The resulting timestamped transcripts and subtitles can feed an agent workflow, meeting notes, or video tools.
 
-The binary does not connect to an agent or send it audio. It saves files locally, which your agent or automation can consume. Rust developers can use the library API to build a tighter integration and receive transcript events directly.
+In its normal CLI mode, the binary saves files locally for an agent or automation to consume. In `--mcp` mode, an agent can control capture and receive transcript events over stdio MCP; raw audio is not sent to the agent. Rust developers can also use the library API to receive transcript events directly.
+
+For direct agent control, launch the binary with `--mcp` to expose a stdio MCP server with tools to start capture, check status, page through transcript events by cursor, and stop capture. MCP mode returns transcript data directly and does not write audio or transcript files.
 
 Transcription runs on your Mac. The first run downloads model weights and needs internet access. Audio recordings and transcripts stay local unless you choose to share or process them elsewhere.
 
@@ -48,6 +50,7 @@ Once you see `[READY]`, speak a sentence, pause, then play a separate spoken cli
 | `--lang en` | Pins English. Omit for automatic detection. Whistle accepts one language per run: `en`, `de`, `fr`, `es`, `it`, `nl`, or `pl`. Swedish is unsupported. |
 | `--mic-name MacBook` | Selects the first microphone whose name contains `MacBook`. |
 | `--show-partials` | Shows tentative streaming text alongside settled `[COMMIT]` text. |
+| `--mcp` | Runs a stdio MCP server with recording lifecycle and transcript retrieval tools. |
 | `--out-dir PATH` | Changes the output root from `recordings/`. |
 | `--save wav,jsonl,vtt,srt` | Selects files to save. This is the default and preserves all outputs. Use a subset such as `--save jsonl,vtt`, or `--save none` to save no files. |
 | `--weights PATH` | Uses an existing local `whistle.cact` file. |
@@ -69,6 +72,25 @@ There are two Rust APIs, depending on who owns audio capture:
 
 - [`bt-whistle-scribe`](#capture-mac-audio-and-transcribe) captures the Mac microphone and optional system playback, then emits typed transcript events. This capture API is currently macOS-only and is not published to crates.io.
 - [`whistle-scribe-core`](crates/whistle-scribe-core/README.md) accepts caller-provided audio and emits the same event types. Use it when your application already owns audio capture, for example from a video or meeting pipeline.
+
+### Connect an MCP client
+
+Configure your MCP client to launch the release binary as a stdio server. For clients that use the `mcpServers` configuration shape:
+
+```json
+{
+  "mcpServers": {
+    "whistle-scribe": {
+      "command": "/absolute/path/to/bt-whistle-scribe",
+      "args": ["--mcp", "--lang", "en"]
+    }
+  }
+}
+```
+
+Omit `--lang en` to allow automatic language detection. Add `--weights /path/to/whistle.cact` to use local model weights. The MCP `start_recording` tool captures both the microphone and system playback by default; pass `{"capture_remote": false}` to capture only the microphone. CLI defaults can also be set with `--no-remote-tap`, `--mic-name`, and `--vad-threshold`.
+
+Use the `status` tool to check capture state. `get_transcripts` returns committed, partial, final, and error events with monotonically increasing cursors. Pass its `next_cursor` on the next call to retrieve only newer events. The server retains the most recent 10,000 events in memory; a `truncated` response means the requested cursor predates retained history. Call `stop_recording` to flush audio and final transcripts before ending capture. Starting capture may take time while Whistle loads its model and macOS initializes audio devices. Grant microphone permission to the MCP host and Screen & System Audio Recording permission when capturing system playback.
 
 ### Capture Mac audio and transcribe
 
@@ -126,44 +148,10 @@ whistle-scribe-core = { path = "../whistle-scribe/crates/whistle-scribe-core" }
 
 Generate the API reference locally with `cargo doc -p whistle-scribe-core --open`.
 
-For end-to-end live integrations, pass audio from an application worker thread and consume `TranscriptionEvent`s continuously. The binary’s `--save jsonl,vtt,srt` outputs are a simple file-based handoff for agents that watch session directories.
-
-```rust,no_run
-use std::path::PathBuf;
-use std::time::Duration;
-use whistle_scribe_core::{
-    AudioBuffer, AudioFormat, ModelSource, SessionConfig, TranscriptionEvent,
-    TranscriptionSession,
-};
-
-let config = SessionConfig::builder()
-    .model_source(ModelSource::Local(PathBuf::from("whistle.cact")))
-    .build()?;
-let mut session = TranscriptionSession::start(config)?;
-
-// Audio samples are interleaved f32; media timestamps are seconds on the caller's timeline.
-let samples = vec![0.0_f32; 48_000];
-let format = AudioFormat::new(48_000, 1)?;
-let audio = AudioBuffer::new(format, &samples)?;
-session
-    .client()
-    .transcribe("meeting/mix", 12.0, 13.0, audio)?;
-
-while let Some(event) = session.recv_event_timeout(Duration::from_millis(100))? {
-    if let TranscriptionEvent::Final(record) = event {
-        println!("{}", record.text);
-        break;
-    }
-}
-session.shutdown()?;
-# Ok::<(), whistle_scribe_core::Error>(())
-```
-
-Choose `ModelSource::DownloadIfMissing` explicitly when automatic cache download is acceptable.
-One session owns Whistle's process-wide engine; clone its client for submitting multiple tracks.
-The client uses bounded input and event queues and may block under backpressure. Drain events
-during long sessions and submit from a worker thread, not an audio device callback. The library's
-rustdoc has the complete API reference.
+For end-to-end live integrations, pass real audio from an application worker thread and consume
+`TranscriptionEvent`s continuously. The crate guide covers model selection, audio formats,
+timestamps, streaming, backpressure, and orderly shutdown. The binary’s `--save jsonl,vtt,srt`
+outputs are a file-based handoff for agents that watch session directories.
 
 ## Report a problem
 
