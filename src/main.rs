@@ -1,24 +1,17 @@
 mod capture;
+mod capture_manager;
 mod subtitles;
 mod tap;
 
-use anyhow::{Context, Result};
-use capture::{run_capture_pipeline, StreamPipelineConfig};
+use anyhow::Result;
+use capture_manager::{CaptureConfig, CaptureManager};
 use clap::{Parser, ValueEnum};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rtrb::RingBuffer;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
-use std::time::Instant;
 use subtitles::SubtitleExporter;
-use tap::SystemAudioTap;
 use whistle_scribe_core::{
     Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent,
-    TranscriptionSession,
 };
 
 #[derive(Parser, Debug)]
@@ -80,7 +73,7 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
     let cli = Cli::parse();
-    tracing::debug!("Starting Whistle actor and loading model weights");
+    tracing::debug!("Starting capture manager and loading model weights");
 
     let session_stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let session_dir = cli.out_dir.join(format!("session_{session_stamp}"));
@@ -107,141 +100,50 @@ fn main() -> Result<()> {
         cli.save.contains(&OutputFormat::Vtt),
         cli.save.contains(&OutputFormat::Srt),
     );
-    let model_source = match cli.weights {
-        Some(path) => ModelSource::Local(path),
-        None => ModelSource::DownloadIfMissing,
-    };
-    let mut config = SessionConfig::builder().model_source(model_source);
-    if let Some(language) = cli.lang {
-        config = config.language(language);
-    }
-    let mut session = TranscriptionSession::start(config.build()?)?;
-    tracing::debug!("Whistle session ready");
-    let tx = session.client();
 
-    let running = Arc::new(AtomicBool::new(true));
-    let ctrlc_flag = Arc::clone(&running);
-    ctrlc::set_handler(move || {
-        ctrlc_flag.store(false, Ordering::SeqCst);
+    let model_source = cli
+        .weights
+        .map_or(ModelSource::DownloadIfMissing, ModelSource::Local);
+    let mut session_config = SessionConfig::builder().model_source(model_source);
+    if let Some(language) = cli.lang {
+        session_config = session_config.language(language);
+    }
+    let mut manager = CaptureManager::new(session_config.build()?)?;
+    tracing::debug!("Whistle session ready");
+    let capture_info = manager.start_recording(CaptureConfig {
+        output_directory: session_dir.clone(),
+        save_wav: cli.save.contains(&OutputFormat::Wav),
+        capture_remote: !cli.no_remote_tap,
+        microphone_name: cli.mic_name.clone(),
+        vad_threshold: cli.vad_threshold,
     })?;
 
-    let session_epoch = Instant::now();
-    let mut worker_handles = Vec::new();
-
-    // --- Channel 1: Outbound System / Bluetooth Headphone Audio ([REMOTE]) ---
-    let sys_tap = if !cli.no_remote_tap {
-        tracing::debug!(channel = "REMOTE", "Creating Core Audio process tap");
-        let (tap_prod, tap_cons) = RingBuffer::<f32>::new(48_000 * 4 * 2);
-        let tap = SystemAudioTap::start(tap_prod)?;
-        tracing::debug!(channel = "REMOTE", "Core Audio process tap created");
-        let tap_rate = tap.sample_rate as usize;
-        let dropped = Arc::clone(&tap.dropped_samples);
-        let report_running = Arc::clone(&running);
-        thread::Builder::new()
-            .name("tap-drop-monitor".into())
-            .spawn(move || {
-                let mut last = 0;
-                while report_running.load(Ordering::Relaxed) {
-                    thread::sleep(std::time::Duration::from_secs(1));
-                    let total = dropped.load(Ordering::Relaxed);
-                    if total > last {
-                        tracing::warn!(
-                            channel = "REMOTE",
-                            dropped_samples = total - last,
-                            total_dropped_samples = total,
-                            "Ring buffer pressure dropped audio samples"
-                        );
-                        last = total;
-                    }
-                }
-            })?;
+    if let Some(remote_rate) = capture_info.remote_sample_rate {
         println!(
             "[INIT] [REMOTE] Core Audio Process Tap active ({} Hz stereo -> 16 kHz mono)",
-            tap_rate
+            remote_rate
         );
-
-        let remote_cfg = StreamPipelineConfig {
-            track_id: "remote".into(),
-            in_rate: tap_rate,
-            channels: 2,
-            vad_rms_threshold: cli.vad_threshold,
-            wav_path: cli
-                .save
-                .contains(&OutputFormat::Wav)
-                .then(|| session_dir.join("remote_tap.wav")),
-            session_epoch,
-            transcriber: tx.clone(),
-            running: Arc::clone(&running),
-        };
-        worker_handles.push(
-            thread::Builder::new()
-                .name("capture-remote".into())
-                .spawn(move || run_capture_pipeline(tap_cons, remote_cfg))?,
-        );
-        Some(tap)
-    } else {
-        tracing::debug!(channel = "REMOTE", "Tap disabled by --no-remote-tap");
-        None
-    };
-
-    // --- Channel 2: Active Bluetooth or Built-in Microphone ([LOCAL]) ---
-    tracing::debug!("Initializing CPAL default host");
-    let host = cpal::default_host();
-    tracing::debug!("Selecting input microphone");
-    let mic_device = select_input_device(&host, cli.mic_name.as_deref())?;
-    tracing::debug!("Microphone selected");
-    let mic_label = mic_device.name().unwrap_or_else(|_| "unknown".into());
-    tracing::debug!("Querying default microphone input configuration");
-    let mic_config = mic_device.default_input_config()?;
-    tracing::debug!("Microphone input configuration available");
-    let mic_rate = mic_config.sample_rate().0 as usize;
-    let mic_channels = mic_config.channels() as usize;
-
+    }
     println!(
         "[INIT] [LOCAL]  Microphone '{}' active ({} Hz, {} ch -> 16 kHz mono)",
-        mic_label, mic_rate, mic_channels
+        capture_info.microphone_name,
+        capture_info.microphone_sample_rate,
+        capture_info.microphone_channels
     );
 
-    let (mut mic_prod, mic_cons) = RingBuffer::<f32>::new(48_000 * 4);
-    tracing::debug!("Building microphone input stream");
-    let mic_stream = mic_device.build_input_stream(
-        &mic_config.into(),
-        move |data: &[f32], _| {
-            let _ = mic_prod.push_partial_slice(data);
-        },
-        |err| tracing::error!(channel = "LOCAL", error = %err, "Audio stream error"),
-        None,
-    )?;
-    tracing::debug!("Starting microphone input stream");
-    mic_stream.play()?;
-    tracing::debug!("Microphone input stream started");
+    let stop_handle = manager.stop_handle()?;
+    ctrlc::set_handler(move || stop_handle.request_stop())?;
+    if save_any {
+        println!(
+            "[READY] Capturing audio to '{}'. Press Ctrl+C to stop.",
+            session_dir.display()
+        );
+    } else {
+        println!("[READY] Capturing audio; no output files will be saved. Press Ctrl+C to stop.");
+    }
 
-    let local_cfg = StreamPipelineConfig {
-        track_id: "local".into(),
-        in_rate: mic_rate,
-        channels: mic_channels,
-        vad_rms_threshold: cli.vad_threshold,
-        wav_path: cli
-            .save
-            .contains(&OutputFormat::Wav)
-            .then(|| session_dir.join("local_mic.wav")),
-        session_epoch,
-        transcriber: tx,
-        running: Arc::clone(&running),
-    };
-    worker_handles.push(
-        thread::Builder::new()
-            .name("capture-local".into())
-            .spawn(move || run_capture_pipeline(mic_cons, local_cfg))?,
-    );
-
-    println!(
-        "[READY] Saving WAV + word-timestamped JSONL to '{}'. Press Ctrl+C to stop.",
-        session_dir.display()
-    );
-
-    while running.load(Ordering::SeqCst) {
-        if let Some(event) = session.recv_event_timeout(std::time::Duration::from_millis(100))? {
+    while manager.is_recording() {
+        if let Some(event) = manager.recv_event_timeout(std::time::Duration::from_millis(100))? {
             handle_event(
                 event,
                 cli.show_partials,
@@ -252,31 +154,10 @@ fn main() -> Result<()> {
         }
     }
 
-    println!(
-        "
-[STOP] Flushing audio buffers and finalizing transcripts..."
-    );
-    drop(mic_stream);
-    drop(sys_tap);
-
-    while worker_handles.iter().any(|handle| !handle.is_finished()) {
-        if let Some(event) = session.recv_event_timeout(std::time::Duration::from_millis(50))? {
-            handle_event(
-                event,
-                cli.show_partials,
-                &mut transcript_writer,
-                &mut subtitle_exporter,
-                &session_dir,
-            )?;
-        }
-    }
-    let workers_result = worker_handles.into_iter().try_for_each(|handle| {
-        handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("Capture thread panicked"))?
-    });
-    session.shutdown()?;
-    while let Some(event) = session.try_recv_event()? {
+    println!("\n[STOP] Flushing audio buffers and finalizing transcripts...");
+    let stop_result = manager.stop_recording();
+    let shutdown_result = manager.shutdown();
+    while let Some(event) = manager.try_recv_event()? {
         handle_event(
             event,
             cli.show_partials,
@@ -289,7 +170,8 @@ fn main() -> Result<()> {
         writer.flush()?;
     }
     subtitle_exporter.flush()?;
-    workers_result?;
+    stop_result?;
+    shutdown_result?;
     if save_any {
         println!("[DONE] Session archived in '{}'.", session_dir.display());
     } else {
@@ -397,20 +279,4 @@ impl From<TranscriptRecord> for CliTranscriptRecord {
                 .collect(),
         }
     }
-}
-
-fn select_input_device(host: &cpal::Host, filter: Option<&str>) -> Result<cpal::Device> {
-    if let Some(needle) = filter {
-        let needle_lower = needle.to_lowercase();
-        for dev in host.input_devices()? {
-            if let Ok(name) = dev.name() {
-                if name.to_lowercase().contains(&needle_lower) {
-                    return Ok(dev);
-                }
-            }
-        }
-        anyhow::bail!("No input audio device matching substring '{needle}'");
-    }
-    host.default_input_device()
-        .context("No default input audio device found")
 }

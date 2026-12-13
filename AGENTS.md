@@ -25,7 +25,8 @@ Agents modifying this codebase MUST preserve these four runtime invariants:
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | CLI parsing (`clap`), session directory creation, `Ctrl+C` signal handling, and thread lifecycle orchestration. |
+| `src/main.rs` | CLI parsing (`clap`), session output handling, `Ctrl+C` signal handling, and orchestration through `CaptureManager`. |
+| `src/capture_manager.rs` | Reusable microphone/system-audio start/stop lifecycle, device selection, capture worker ownership, and ordered transcription-event draining. |
 | `src/tap.rs` | `objc2-core-audio` FFI wrapper for `CATapDescription` + private `AudioAggregateDevice` (`SystemAudioTap`). |
 | `src/capture.rs` | CLI SPSC consumer thread: downmix, `rubato` resampling (native rate -> 16 kHz), WAV archiving, RMS + hangover VAD, and submission through the public session client. |
 | `crates/whistle-scribe-core/src/lib.rs` | Public capture-independent API, audio types, model configuration, transcript records, and events. |

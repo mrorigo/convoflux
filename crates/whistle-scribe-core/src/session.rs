@@ -77,6 +77,7 @@ enum Command {
     Abort {
         id: u64,
     },
+    Flush(mpsc::Sender<()>),
     Shutdown,
 }
 
@@ -178,6 +179,36 @@ impl TranscriptionSession {
                 return Err(Error::SessionStopped);
             }
         }
+        Ok(())
+    }
+
+    /// Waits until all transcription commands submitted before this call have completed.
+    ///
+    /// Events produced while waiting are retained for subsequent event reads. This is useful
+    /// when a caller stops one capture interval but keeps the session alive for another.
+    pub fn flush(&mut self) -> Result<()> {
+        let (response_tx, response_rx) = mpsc::channel();
+        let mut command = Some(Command::Flush(response_tx));
+        while let Some(pending) = command.take() {
+            self.collect_events();
+            match self.client.tx.try_send(pending) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    command = Some(returned);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(TrySendError::Disconnected(_)) => return Err(Error::SessionStopped),
+            }
+        }
+        loop {
+            self.collect_events();
+            match response_rx.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(Error::SessionStopped),
+            }
+        }
+        self.collect_events();
         Ok(())
     }
 
@@ -452,6 +483,9 @@ fn run_actor(
     let mut pending_batches = Vec::new();
     while let Ok(command) = commands.recv() {
         match command {
+            Command::Flush(response) => {
+                let _ = response.send(());
+            }
             Command::Shutdown => break,
             Command::Batch {
                 track_id,
@@ -483,6 +517,7 @@ fn run_actor(
                 let _ = response.send(true);
                 let mut committed_len = 0;
                 let mut finished_utterance = None;
+                let mut pending_flushes = Vec::new();
                 loop {
                     match commands.recv() {
                         Ok(Command::Push { id: push_id, pcm }) if push_id == id => {
@@ -563,6 +598,7 @@ fn run_actor(
                         Ok(Command::Start { response, .. }) => {
                             let _ = response.send(false);
                         }
+                        Ok(Command::Flush(response)) => pending_flushes.push(response),
                         Ok(Command::Abort { id: abort_id }) if abort_id == id => {
                             stream.take();
                             break;
@@ -604,6 +640,9 @@ fn run_actor(
                             &events,
                         );
                     }
+                }
+                for response in pending_flushes {
+                    let _ = response.send(());
                 }
             }
             Command::Push { .. } | Command::Finish { .. } | Command::Abort { .. } => {}
