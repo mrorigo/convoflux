@@ -9,7 +9,7 @@ Use an Apple Silicon Mac running macOS 14.2 or later, with Rust and Cargo instal
 From a clean checkout, build once from the repository root. This embeds the microphone and system audio permission descriptions in the app binary.
 
 ```sh
-cargo rustc --release --locked -- -C "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$PWD/Info.plist"
+cargo build --release --locked
 ```
 
 When prompted, allow microphone access. For the playback test, also allow system audio recording. If a prompt was dismissed, check **System Settings → Privacy & Security → Microphone** and **Screen & System Audio Recording**, then relaunch.

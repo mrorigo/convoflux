@@ -1,0 +1,50 @@
+name: macOS arm64 release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build macOS arm64 binary
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = "arm64"
+
+      - name: Build release binary
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Package binary and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_dir="target/aarch64-apple-darwin/release"
+          stage_dir="dist/bt-whistle-scribe-macos-arm64"
+          mkdir -p "$stage_dir"
+          cp "$release_dir/bt-whistle-scribe" "$stage_dir/"
+          cp README.md "$stage_dir/"
+          tar -C dist -czf dist/bt-whistle-scribe-macos-arm64.tar.gz bt-whistle-scribe-macos-arm64
+          shasum -a 256 dist/bt-whistle-scribe-macos-arm64.tar.gz > dist/bt-whistle-scribe-macos-arm64.tar.gz.sha256
+
+      - name: Create GitHub release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/bt-whistle-scribe-macos-arm64.tar.gz \
+            dist/bt-whistle-scribe-macos-arm64.tar.gz.sha256 \
+            --clobber
