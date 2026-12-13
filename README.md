@@ -40,17 +40,19 @@ Once you see `[READY]`, speak a sentence, pause, then play a separate spoken cli
 | `--mic-name MacBook` | Selects the first microphone whose name contains `MacBook`. |
 | `--show-partials` | Shows tentative streaming text alongside settled `[COMMIT]` text. |
 | `--out-dir PATH` | Changes the output root from `recordings/`. |
+| `--save wav,jsonl,vtt,srt` | Selects files to save. This is the default and preserves all outputs. Use a subset such as `--save jsonl,vtt`, or `--save none` to save no files. |
 | `--weights PATH` | Uses an existing local `whistle.cact` file. |
 
 ## Check the recording
 
 The console prints the session directory, usually `recordings/session_YYYYMMDD_HHMMSS/`.
 
-- `local_mic.wav` contains microphone audio.
+- `local_mic.wav` contains microphone audio when WAV output is enabled.
 - `remote_tap.wav` contains system playback and is created when the tap is enabled.
 - `transcript.jsonl` contains one JSON record per finalized utterance, with the source, language, text, and word times relative to the utterance and the session.
+- `<track>.vtt` and `<track>.srt` contain phrase-level subtitle cues for each track (for example `local.vtt` and `remote.srt`). Cue times use the session media timeline. Separate files preserve overlapping local and remote speech; JSONL retains word-level times.
 
-The WAVs are 16 kHz, 16-bit mono. Use test speech you have permission to record. Recordings and transcripts may contain private content. Review them before sharing.
+The WAVs, when enabled, are 16 kHz, 16-bit mono. Use test speech you have permission to record. Recordings and transcripts may contain private content. Review them before sharing.
 
 ## Use the transcription library
 

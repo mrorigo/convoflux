@@ -43,8 +43,8 @@ pub struct StreamPipelineConfig {
     pub channels: usize,
     /// RMS threshold used to classify a frame as speech.
     pub vad_rms_threshold: f32,
-    /// Destination for the mono 16 kHz WAV archive.
-    pub wav_path: PathBuf,
+    /// Optional destination for the mono 16 kHz WAV archive.
+    pub wav_path: Option<PathBuf>,
     /// Monotonic time corresponding to the start of the session.
     pub session_epoch: Instant,
     /// Handle for submitting utterance audio to the shared inference session.
@@ -88,7 +88,10 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
-    let mut wav_writer = WavWriter::new(BufWriter::new(File::create(&cfg.wav_path)?), spec)?;
+    let mut wav_writer = match cfg.wav_path.as_ref() {
+        Some(path) => Some(WavWriter::new(BufWriter::new(File::create(path)?), spec)?),
+        None => None,
+    };
 
     // 30 ms analysis frame at native input sample rate
     let chunk_frames = cfg
@@ -153,9 +156,11 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         };
 
         // Persist continuous 16 kHz mono WAV archive
-        for &s in &resampled {
-            let pcm_i16 = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            wav_writer.write_sample(pcm_i16)?;
+        if let Some(writer) = wav_writer.as_mut() {
+            for &s in &resampled {
+                let pcm_i16 = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                writer.write_sample(pcm_i16)?;
+            }
         }
 
         // Energy + hangover VAD segmentation
@@ -202,7 +207,9 @@ pub fn run_capture_pipeline(mut consumer: Consumer<f32>, cfg: StreamPipelineConf
         )?;
     }
 
-    wav_writer.finalize()?;
+    if let Some(writer) = wav_writer {
+        writer.finalize()?;
+    }
     Ok(())
 }
 

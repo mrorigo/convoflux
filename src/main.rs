@@ -1,9 +1,10 @@
 mod capture;
+mod subtitles;
 mod tap;
 
 use anyhow::{Context, Result};
 use capture::{run_capture_pipeline, StreamPipelineConfig};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::RingBuffer;
 use std::fs::{self, File, OpenOptions};
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
+use subtitles::SubtitleExporter;
 use tap::SystemAudioTap;
 use whistle_scribe_core::{
     Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent,
@@ -33,9 +35,18 @@ struct Cli {
     #[arg(long, value_name = "CODE")]
     lang: Option<Language>,
 
-    /// Output directory root for WAV recordings and word-timestamped JSONL transcripts
+    /// Output directory root for selected recordings and transcripts
     #[arg(long, default_value = "recordings")]
     out_dir: PathBuf,
+
+    /// Output formats to save: wav, jsonl, vtt, srt, or none. Separate multiple formats with commas.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        default_value = "wav,jsonl,vtt,srt"
+    )]
+    save: Vec<OutputFormat>,
 
     /// Optional substring filter to select a specific input microphone (e.g., "MacBook" to avoid BT HFP degradation)
     #[arg(long)]
@@ -54,6 +65,15 @@ struct Cli {
     vad_threshold: f32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum OutputFormat {
+    Wav,
+    Jsonl,
+    Vtt,
+    Srt,
+    None,
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
@@ -64,14 +84,29 @@ fn main() -> Result<()> {
 
     let session_stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let session_dir = cli.out_dir.join(format!("session_{session_stamp}"));
-    fs::create_dir_all(&session_dir)?;
+    anyhow::ensure!(
+        !cli.save.contains(&OutputFormat::None) || cli.save.len() == 1,
+        "--save none cannot be combined with other output formats"
+    );
+    let save_any = !cli.save.contains(&OutputFormat::None);
+    if save_any {
+        fs::create_dir_all(&session_dir)?;
+    }
 
-    let jsonl_path = session_dir.join("transcript.jsonl");
-    let transcript_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&jsonl_path)?;
-    let mut transcript_writer = BufWriter::new(transcript_file);
+    let mut transcript_writer = if cli.save.contains(&OutputFormat::Jsonl) {
+        let jsonl_path = session_dir.join("transcript.jsonl");
+        let transcript_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&jsonl_path)?;
+        Some(BufWriter::new(transcript_file))
+    } else {
+        None
+    };
+    let mut subtitle_exporter = SubtitleExporter::new(
+        cli.save.contains(&OutputFormat::Vtt),
+        cli.save.contains(&OutputFormat::Srt),
+    );
     let model_source = match cli.weights {
         Some(path) => ModelSource::Local(path),
         None => ModelSource::DownloadIfMissing,
@@ -130,7 +165,10 @@ fn main() -> Result<()> {
             in_rate: tap_rate,
             channels: 2,
             vad_rms_threshold: cli.vad_threshold,
-            wav_path: session_dir.join("remote_tap.wav"),
+            wav_path: cli
+                .save
+                .contains(&OutputFormat::Wav)
+                .then(|| session_dir.join("remote_tap.wav")),
             session_epoch,
             transcriber: tx.clone(),
             running: Arc::clone(&running),
@@ -183,7 +221,10 @@ fn main() -> Result<()> {
         in_rate: mic_rate,
         channels: mic_channels,
         vad_rms_threshold: cli.vad_threshold,
-        wav_path: session_dir.join("local_mic.wav"),
+        wav_path: cli
+            .save
+            .contains(&OutputFormat::Wav)
+            .then(|| session_dir.join("local_mic.wav")),
         session_epoch,
         transcriber: tx,
         running: Arc::clone(&running),
@@ -201,7 +242,13 @@ fn main() -> Result<()> {
 
     while running.load(Ordering::SeqCst) {
         if let Some(event) = session.recv_event_timeout(std::time::Duration::from_millis(100))? {
-            handle_event(event, cli.show_partials, &mut transcript_writer)?;
+            handle_event(
+                event,
+                cli.show_partials,
+                &mut transcript_writer,
+                &mut subtitle_exporter,
+                &session_dir,
+            )?;
         }
     }
 
@@ -214,7 +261,13 @@ fn main() -> Result<()> {
 
     while worker_handles.iter().any(|handle| !handle.is_finished()) {
         if let Some(event) = session.recv_event_timeout(std::time::Duration::from_millis(50))? {
-            handle_event(event, cli.show_partials, &mut transcript_writer)?;
+            handle_event(
+                event,
+                cli.show_partials,
+                &mut transcript_writer,
+                &mut subtitle_exporter,
+                &session_dir,
+            )?;
         }
     }
     let workers_result = worker_handles.into_iter().try_for_each(|handle| {
@@ -224,18 +277,33 @@ fn main() -> Result<()> {
     });
     session.shutdown()?;
     while let Some(event) = session.try_recv_event()? {
-        handle_event(event, cli.show_partials, &mut transcript_writer)?;
+        handle_event(
+            event,
+            cli.show_partials,
+            &mut transcript_writer,
+            &mut subtitle_exporter,
+            &session_dir,
+        )?;
     }
-    transcript_writer.flush()?;
+    if let Some(writer) = transcript_writer.as_mut() {
+        writer.flush()?;
+    }
+    subtitle_exporter.flush()?;
     workers_result?;
-    println!("[DONE] Session archived in '{}'.", session_dir.display());
+    if save_any {
+        println!("[DONE] Session archived in '{}'.", session_dir.display());
+    } else {
+        println!("[DONE] Session finished; no output files were saved.");
+    }
     Ok(())
 }
 
 fn handle_event(
     event: TranscriptionEvent,
     show_partials: bool,
-    transcript_writer: &mut BufWriter<File>,
+    transcript_writer: &mut Option<BufWriter<File>>,
+    subtitle_exporter: &mut SubtitleExporter,
+    session_dir: &std::path::Path,
 ) -> Result<()> {
     match event {
         TranscriptionEvent::Committed {
@@ -258,6 +326,7 @@ fn handle_event(
         ),
         TranscriptionEvent::Partial { .. } => {}
         TranscriptionEvent::Final(record) => {
+            subtitle_exporter.write_record(session_dir, &record)?;
             let track_label = record.track_id.to_uppercase();
             let word_spans: Vec<String> = record
                 .words
@@ -273,9 +342,11 @@ fn handle_event(
                 record.text,
                 word_spans.join(" ")
             );
-            serde_json::to_writer(&mut *transcript_writer, &CliTranscriptRecord::from(record))?;
-            transcript_writer.write_all(b"\n")?;
-            transcript_writer.flush()?;
+            if let Some(writer) = transcript_writer.as_mut() {
+                serde_json::to_writer(&mut *writer, &CliTranscriptRecord::from(record))?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
         }
         TranscriptionEvent::Error { track_id, message } => {
             tracing::warn!(track_id, error = %message, "Utterance transcription failed");
