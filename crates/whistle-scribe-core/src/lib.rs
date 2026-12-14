@@ -1,8 +1,9 @@
-//! Capture-independent local transcription with Cactus Whistle.
+//! Capture-independent local transcription with Cactus Whistle or Phonon-2.5.
 //!
-//! The core crate accepts caller-provided audio, owns one Whistle engine for the process, and
+//! The core crate accepts caller-provided audio, owns one transcription engine for the process, and
 //! emits typed transcription events. It does not open audio devices, install signal handlers,
-//! print output, or write recordings. Live streaming accepts 16 kHz mono `f32`; complete
+//! print output, or write recordings. Utterance streams accept 16 kHz mono `f32`; Whistle emits
+//! interim updates while Phonon-2.5 emits a final event after the utterance ends. Complete
 //! utterances can use any supported interleaved `f32` format and are downmixed/resampled here.
 //!
 //! # Example
@@ -41,10 +42,10 @@ use thiserror::Error;
 
 pub use session::{TranscriptionClient, TranscriptionSession, UtteranceStream};
 
-/// Whistle's required mono PCM sample rate in samples per second.
+/// Required mono PCM sample rate in samples per second.
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// Maximum duration accepted for one Whistle utterance.
+/// Maximum duration accepted for one utterance by either backend.
 pub const MAX_UTTERANCE_SECONDS: u32 = 30;
 
 /// Errors returned by the public transcription API.
@@ -62,8 +63,8 @@ pub enum Error {
     /// The actor has stopped or its command channel is closed.
     #[error("transcription session is stopped")]
     SessionStopped,
-    /// Whistle model loading or engine construction failed.
-    #[error("Whistle initialization failed: {0}")]
+    /// Model loading or engine construction failed.
+    #[error("transcription model initialization failed: {0}")]
     Model(String),
     /// Audio resampling or processing failed.
     #[error("audio processing failed: {0}")]
@@ -79,7 +80,7 @@ pub enum Error {
 /// Result type used by the public API.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A language supported by Whistle.
+/// A language supported by the Whistle backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     /// English (`en`).
@@ -149,13 +150,17 @@ impl std::fmt::Display for Language {
     }
 }
 
-/// Selects where the Whistle model weights come from.
+/// Selects the transcription model and where its weights come from.
 #[derive(Debug, Clone)]
 pub enum ModelSource {
-    /// Read weights from a local `.cact` file.
+    /// Whistle: read weights from a local `.cact` file.
     Local(PathBuf),
-    /// Use the Cactus cache, downloading the model if it is missing.
+    /// Whistle: use the Cactus cache, downloading the model if it is missing.
     DownloadIfMissing,
+    /// Read a Phonon-2.5 release archive (`.tar.zst`) from a local path.
+    Phonon25Local(PathBuf),
+    /// Use the Phonon-2.5 cache, downloading the model if it is missing.
+    Phonon25DownloadIfMissing,
 }
 
 /// Configuration for one process-wide transcription session.
@@ -197,6 +202,17 @@ impl SessionConfigBuilder {
         let model_source = self.model_source.ok_or_else(|| {
             Error::InvalidConfig("model source must be selected explicitly".into())
         })?;
+        if self.language.is_some()
+            && matches!(
+                &model_source,
+                ModelSource::Phonon25Local(_) | ModelSource::Phonon25DownloadIfMissing
+            )
+        {
+            return Err(Error::InvalidConfig(
+                "Phonon-2.5 detects language automatically and does not accept a language pin"
+                    .into(),
+            ));
+        }
         Ok(SessionConfig {
             model_source,
             language: self.language,
@@ -215,7 +231,7 @@ pub struct AudioFormat {
 }
 
 impl AudioFormat {
-    /// Creates a format after checking Whistle's supported input rate and channel limits.
+/// Creates a format after checking the supported input rate and channel limits.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self> {
         if !(8_000..=192_000).contains(&sample_rate) || !(1..=8).contains(&channels) {
             return Err(Error::InvalidAudio(
@@ -242,7 +258,7 @@ impl AudioFormat {
 /// A recognized word with utterance-relative and media-timeline timestamps, in seconds.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WordTiming {
-    /// Recognized word, including punctuation when supplied by Whistle.
+    /// Recognized word, including punctuation when supplied by the backend.
     pub word: String,
     /// Start offset relative to the utterance start.
     pub utterance_start_seconds: f64,
@@ -259,7 +275,7 @@ pub struct WordTiming {
 pub struct TranscriptRecord {
     /// Caller-provided audio track identifier.
     pub track_id: TrackId,
-    /// Language code reported by Whistle.
+    /// Language code reported by the backend (`und` when unavailable).
     pub language: String,
     /// Utterance start on the caller's media timeline, in seconds.
     pub media_start_seconds: f64,
@@ -269,7 +285,7 @@ pub struct TranscriptRecord {
     pub completed_at_utc: chrono::DateTime<chrono::Utc>,
     /// Final recognized text.
     pub text: String,
-    /// Word timings; empty when Whistle provides no word timestamps.
+    /// Word timings; empty when the backend provides no word timestamps.
     pub words: Vec<WordTiming>,
 }
 

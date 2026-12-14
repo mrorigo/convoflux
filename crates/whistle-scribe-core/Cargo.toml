@@ -2,15 +2,22 @@
 name = "whistle-scribe-core"
 version = "0.1.2"
 edition = "2021"
-description = "Capture-independent local audio transcription with Whistle"
+description = "Capture-independent local audio transcription with Whistle or Phonon-2.5"
 readme = "README.md"
 keywords = ["audio", "transcription", "speech-recognition", "local"]
 categories = ["multimedia::audio"]
 
 [dependencies]
 cactus-rs = "0.3"
+phonon-rs = { version = "0.1.3", default-features = false, optional = true }
+ureq = { version = "2.12", optional = true }
+sha2 = { version = "0.11", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 rubato = "0.16"
 serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1"
 thiserror = "2.0"
+
+[features]
+default = []
+phonon-25 = ["dep:phonon-rs", "dep:ureq", "dep:sha2"]

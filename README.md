@@ -47,13 +47,15 @@ Once you see `[READY]`, speak a sentence, pause, then play a separate spoken cli
 
 | Option | What it does |
 | --- | --- |
-| `--lang en` | Pins English. Omit for automatic detection. Whistle accepts one language per run: `en`, `de`, `fr`, `es`, `it`, `nl`, or `pl`. Swedish is unsupported. |
+| `--lang en` | Pins English for Whistle. Whistle accepts one language per run: `en`, `de`, `fr`, `es`, `it`, `nl`, or `pl`. |
 | `--mic-name MacBook` | Selects the first microphone whose name contains `MacBook`. |
-| `--show-partials` | Shows tentative streaming text alongside settled `[COMMIT]` text. |
+| `--show-partials` | Shows tentative streaming text alongside settled `[COMMIT]` text (Whistle only). |
 | `--mcp` | Runs a stdio MCP server with recording lifecycle and transcript retrieval tools. |
 | `--out-dir PATH` | Changes the output root from `recordings/`. |
 | `--save wav,jsonl,vtt,srt` | Selects files to save. This is the default and preserves all outputs. Use a subset such as `--save jsonl,vtt`, or `--save none` to save no files. |
 | `--weights PATH` | Uses an existing local `whistle.cact` file. |
+| `--model whistle\|phonon25` | Selects the backend. Whistle is the default; Phonon-2.5 is experimental and emits final utterance transcripts. |
+| `--phonon-model PATH` | Uses a local Phonon-2.5 `.tar.zst` archive instead of downloading it on first use. |
 
 ## Check the recording
 
@@ -88,9 +90,11 @@ Configure your MCP client to launch the release binary as a stdio server. For cl
 }
 ```
 
-Omit `--lang en` to allow automatic language detection. Add `--weights /path/to/whistle.cact` to use local model weights. The MCP `start_recording` tool captures both the microphone and system playback by default; pass `{"capture_remote": false}` to capture only the microphone. CLI defaults can also be set with `--no-remote-tap`, `--mic-name`, and `--vad-threshold`.
+Omit `--lang en` to allow automatic language detection. Add `--weights /path/to/whistle.cact` to use local Whistle model weights. To try the multilingual Phonon-2.5 backend, run `bt-whistle-scribe --model phonon25`; it supports Swedish and 24 other languages, detects the language automatically, and downloads the model archive on first use. The Rust backend currently uses Candle on CPU, emits only finalized utterances (no interim partials), and reports `und` for transcript language because its API does not expose a detected language. `--lang` and `--weights` apply only to Whistle. Phonon-2.5 weights are distributed under CC BY 4.0; see the [model card](https://huggingface.co/FermionResearch/Phonon-2.5) for attribution and license terms.
 
-Use the `status` tool to check capture state. `get_transcripts` returns committed, partial, final, and error events with monotonically increasing cursors. Pass its `next_cursor` on the next call to retrieve only newer events. The server retains the most recent 10,000 events in memory; a `truncated` response means the requested cursor predates retained history. Call `stop_recording` to flush audio and final transcripts before ending capture. Starting capture may take time while Whistle loads its model and macOS initializes audio devices. Grant microphone permission to the MCP host and Screen & System Audio Recording permission when capturing system playback.
+The MCP `start_recording` tool captures both the microphone and system playback by default; pass `{"capture_remote": false}` to capture only the microphone. MCP uses the same `--model` and model path options as the CLI. CLI defaults can also be set with `--no-remote-tap`, `--mic-name`, and `--vad-threshold`.
+
+Use the `status` tool to check capture state. `get_transcripts` returns committed, partial, final, and error events with monotonically increasing cursors. Pass its `next_cursor` on the next call to retrieve only newer events. The server retains the most recent 10,000 events in memory; a `truncated` response means the requested cursor predates retained history. Call `stop_recording` to flush audio and final transcripts before ending capture. Starting capture may take time while the selected model loads and macOS initializes audio devices. Grant microphone permission to the MCP host and Screen & System Audio Recording permission when capturing system playback.
 
 ### Capture Mac audio and transcribe
 
@@ -99,7 +103,7 @@ Add the repository as a path dependency:
 ```toml
 [dependencies]
 bt-whistle-scribe = { path = "../whistle-scribe" }
-whistle-scribe-core = { path = "../whistle-scribe/crates/whistle-scribe-core" }
+whistle-scribe-core = { path = "../whistle-scribe/crates/whistle-scribe-core", features = ["phonon-25"] }
 ```
 
 Then start a manager, drain its event queue continuously, and stop it from your application's control flow:

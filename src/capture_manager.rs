@@ -56,7 +56,7 @@ impl CaptureStopHandle {
     }
 }
 
-/// Owns the Whistle session and reusable microphone/system-audio capture lifecycle.
+/// Owns the transcription session and reusable microphone/system-audio capture lifecycle.
 ///
 /// At most one recording can be active at a time. Stop a recording to drain capture workers and
 /// all transcription work before starting another interval. Transcript events remain available
@@ -77,7 +77,7 @@ struct ActiveCapture {
 }
 
 impl CaptureManager {
-    /// Loads one Whistle model for this process and creates an idle capture manager.
+    /// Loads one selected transcription model for this process and creates an idle capture manager.
     pub fn new(config: SessionConfig) -> Result<Self> {
         let session = TranscriptionSession::start(config)?;
         Ok(Self {
@@ -277,7 +277,7 @@ impl CaptureManager {
     /// Stops capture, drains its workers, and waits for all resulting transcriptions to finish.
     ///
     /// Events produced while stopping are retained and can be retrieved through the event methods.
-    /// The loaded Whistle engine remains available for a later recording interval.
+    /// The loaded transcription engine remains available for a later recording interval.
     pub fn stop_recording(&mut self) -> Result<()> {
         let Some(mut active) = self.active.take() else {
             return Ok(());
@@ -323,7 +323,7 @@ impl CaptureManager {
         stop_error.map_or(Ok(()), Err)
     }
 
-    /// Stops any active recording and shuts down the Whistle worker.
+    /// Stops any active recording and shuts down the transcription worker.
     pub fn shutdown(&mut self) -> Result<()> {
         let stop_result = self.stop_recording();
         let shutdown_result = self.session.shutdown();

@@ -15,12 +15,20 @@ use whistle_scribe_core::{
 #[derive(Parser, Debug)]
 #[command(
     name = "bt-whistle-scribe",
-    about = "Tap macOS Bluetooth/System audio streams and transcribe locally with cactus-rs (Whistle)"
+    about = "Tap macOS Bluetooth/System audio streams and transcribe locally with Whistle or Phonon-2.5"
 )]
 struct Cli {
     /// Optional local path to whistle.cact weights (defaults to Weights::fetch() auto-download & cache)
     #[arg(long)]
     weights: Option<PathBuf>,
+
+    /// Transcription backend. Phonon-2.5 produces final utterance transcripts without live partials.
+    #[arg(long, value_enum, default_value = "whistle")]
+    model: ModelChoice,
+
+    /// Optional local Phonon-2.5 .tar.zst model archive (otherwise downloaded on first use).
+    #[arg(long)]
+    phonon_model: Option<PathBuf>,
 
     /// Pin transcription to one language (en, de, fr, es, it, nl, pl). Defaults to auto detection.
     #[arg(long, value_name = "CODE")]
@@ -69,6 +77,13 @@ enum OutputFormat {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum ModelChoice {
+    #[default]
+    Whistle,
+    Phonon25,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -77,6 +92,22 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    anyhow::ensure!(
+        cli.weights.is_none() || cli.model == ModelChoice::Whistle,
+        "--weights is only valid with --model whistle"
+    );
+    anyhow::ensure!(
+        cli.phonon_model.is_none() || cli.model == ModelChoice::Phonon25,
+        "--phonon-model is only valid with --model phonon25"
+    );
+    anyhow::ensure!(
+        cli.lang.is_none() || cli.model == ModelChoice::Whistle,
+        "--lang is not supported by Phonon-2.5 (it detects language automatically)"
+    );
+    anyhow::ensure!(
+        !cli.show_partials || cli.model == ModelChoice::Whistle,
+        "--show-partials is only supported by the Whistle streaming backend"
+    );
     if cli.mcp {
         return mcp::run_stdio(mcp::McpOptions {
             weights: cli.weights,
@@ -84,6 +115,8 @@ async fn main() -> Result<()> {
             capture_remote: !cli.no_remote_tap,
             microphone_name: cli.mic_name,
             vad_threshold: cli.vad_threshold,
+            model: cli.model,
+            phonon_model: cli.phonon_model,
         })
         .await;
     }
@@ -91,7 +124,7 @@ async fn main() -> Result<()> {
 }
 
 fn run_cli(cli: Cli) -> Result<()> {
-    tracing::debug!("Starting capture manager and loading model weights");
+    tracing::debug!(model = ?cli.model, "Starting capture manager and loading model weights");
 
     let session_stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     let session_dir = cli.out_dir.join(format!("session_{session_stamp}"));
@@ -119,15 +152,21 @@ fn run_cli(cli: Cli) -> Result<()> {
         cli.save.contains(&OutputFormat::Srt),
     );
 
-    let model_source = cli
-        .weights
-        .map_or(ModelSource::DownloadIfMissing, ModelSource::Local);
+    let model_source = match cli.model {
+        ModelChoice::Whistle => cli
+            .weights
+            .map_or(ModelSource::DownloadIfMissing, ModelSource::Local),
+        ModelChoice::Phonon25 => cli.phonon_model.map_or(
+            ModelSource::Phonon25DownloadIfMissing,
+            ModelSource::Phonon25Local,
+        ),
+    };
     let mut session_config = SessionConfig::builder().model_source(model_source);
     if let Some(language) = cli.lang {
         session_config = session_config.language(language);
     }
     let mut manager = CaptureManager::new(session_config.build()?)?;
-    tracing::debug!("Whistle session ready");
+    tracing::debug!(model = ?cli.model, "Transcription session ready");
     let capture_info = manager.start_recording(CaptureConfig {
         output_directory: session_dir.clone(),
         save_wav: cli.save.contains(&OutputFormat::Wav),

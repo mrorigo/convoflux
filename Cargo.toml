@@ -11,7 +11,7 @@ resolver = "2"
 
 [dependencies]
 anyhow = "1.0"
-whistle-scribe-core = { path = "crates/whistle-scribe-core" }
+whistle-scribe-core = { path = "crates/whistle-scribe-core", features = ["phonon-25"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"

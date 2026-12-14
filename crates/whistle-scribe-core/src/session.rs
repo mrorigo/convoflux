@@ -18,7 +18,7 @@ const EVENT_CAPACITY: usize = 128;
 const MAX_PENDING_BATCHES: usize = 16;
 const STREAM_PUSH_SAMPLES: usize = (SAMPLE_RATE as usize * 240) / 1000;
 
-/// A session client that can submit independent tracks to the shared Whistle engine.
+/// A session client that can submit independent tracks to the shared transcription engine.
 ///
 /// Commands use a bounded queue. Submission methods can block under backpressure and must not
 /// be called from a real-time audio callback.
@@ -27,7 +27,7 @@ pub struct TranscriptionClient {
     tx: SyncSender<Command>,
 }
 
-/// Owns the Whistle worker and receives events produced by its audio tracks.
+/// Owns the selected model worker and receives events produced by its audio tracks.
 ///
 /// The bounded event queue must be drained during long sessions. If it fills, inference pauses
 /// until the caller consumes more events; input submission then experiences backpressure.
@@ -84,31 +84,49 @@ enum Command {
 impl TranscriptionSession {
     /// Loads the selected model and starts the one engine-owning worker for this process.
     ///
-    /// The caller must choose a model source explicitly. `DownloadIfMissing` may access the
-    /// network while loading; `Local` reads only the supplied path.
+    /// The caller must choose a model source explicitly. Download variants may access the
+    /// network while loading; local variants read only the supplied path.
     pub fn start(config: SessionConfig) -> Result<Self> {
-        let weights = match config.model_source {
-            ModelSource::Local(path) => {
-                Weights::from_file(path).map_err(|error| Error::Model(error.to_string()))?
+        let engine = match config.model_source {
+            ModelSource::Local(path) => InferenceEngine::Whistle(load_whistle(
+                Weights::from_file(path).map_err(|error| Error::Model(error.to_string()))?,
+                config.language,
+            )?),
+            ModelSource::Phonon25Local(path) => {
+                #[cfg(feature = "phonon-25")]
+                {
+                    InferenceEngine::Phonon(load_phonon(Some(path))?)
+                }
+                #[cfg(not(feature = "phonon-25"))]
+                {
+                    let _ = path;
+                    return Err(Error::Model(
+                        "Phonon-2.5 support is disabled; enable the `phonon-25` feature".into(),
+                    ));
+                }
             }
-            ModelSource::DownloadIfMissing => {
-                Weights::fetch().map_err(|error| Error::Model(error.to_string()))?
+            ModelSource::DownloadIfMissing => InferenceEngine::Whistle(load_whistle(
+                Weights::fetch().map_err(|error| Error::Model(error.to_string()))?,
+                config.language,
+            )?),
+            ModelSource::Phonon25DownloadIfMissing => {
+                #[cfg(feature = "phonon-25")]
+                {
+                    InferenceEngine::Phonon(load_phonon(None)?)
+                }
+                #[cfg(not(feature = "phonon-25"))]
+                {
+                    return Err(Error::Model(
+                        "Phonon-2.5 support is disabled; enable the `phonon-25` feature".into(),
+                    ));
+                }
             }
         };
-        let language = config.language.map(Language::cactus);
-        let whistle = Whistle::builder(weights)
-            .options(
-                TranscribeOptions::new()
-                    .with_language(language)
-                    .with_word_timestamps(true),
-            )
-            .build()
-            .map_err(|error| Error::Model(error.to_string()))?;
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
         let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CAPACITY);
         let worker = thread::Builder::new()
             .name("whistle-scribe-inference".into())
-            .spawn(move || run_actor(whistle, command_rx, event_tx))
+            .spawn(move || run_actor(engine, command_rx, event_tx))
             .map_err(|error| Error::Thread(error.to_string()))?;
 
         Ok(Self {
@@ -219,6 +237,155 @@ impl TranscriptionSession {
     }
 }
 
+enum InferenceEngine {
+    Whistle(Whistle),
+    #[cfg(feature = "phonon-25")]
+    Phonon(phonon::engine::Engine),
+}
+
+fn load_whistle(weights: Weights, language: Option<Language>) -> Result<Whistle> {
+    Whistle::builder(weights)
+        .options(
+            TranscribeOptions::new()
+                .with_language(language.map(Language::cactus))
+                .with_word_timestamps(true),
+        )
+        .build()
+        .map_err(|error| Error::Model(error.to_string()))
+}
+
+#[cfg(feature = "phonon-25")]
+fn load_phonon(path: Option<std::path::PathBuf>) -> Result<phonon::engine::Engine> {
+    phonon::engine::init_threads(None);
+    let path = phonon25_archive(path)?;
+    let files =
+        phonon::fermion::load_files(&path).map_err(|error| Error::Model(error.to_string()))?;
+    phonon::engine::Engine::from_files(files, false, phonon::engine::Precision::F32)
+        .map_err(|error| Error::Model(error.to_string()))
+}
+
+#[cfg(feature = "phonon-25")]
+fn phonon25_archive(path: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+
+    const REPOSITORY: &str = "FermionResearch/Phonon-2.5";
+    const ARCHIVE: &str = "phonon-2.5.bps.tar.zst";
+    const REVISION: &str = "2af4bb8ccceb66a8ce06c4081bb968f1802c1e58";
+    const EXPECTED_SHA256: &str =
+        "1faa04053a472cabab3bc31d07f30c23f22906f71044ca10eb1f0de36d1f19a9";
+    if let Some(path) = path {
+        return Ok(path);
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|path| path.join(".cache"))
+        })
+        .ok_or_else(|| Error::Model("could not find a cache directory for Phonon-2.5".into()))?;
+    let destination = base.join("phonon-rs").join("Phonon-2.5").join(ARCHIVE);
+    if destination.is_file() {
+        let cached_sha256 = sha256_file(&destination)?;
+        if cached_sha256 == EXPECTED_SHA256 {
+            return Ok(destination);
+        }
+        tracing::warn!(path = %destination.display(), "Cached Phonon-2.5 archive failed checksum; downloading a fresh copy");
+        std::fs::remove_file(&destination).map_err(|error| Error::Model(error.to_string()))?;
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| Error::Model("invalid Phonon-2.5 cache path".into()))?;
+    std::fs::create_dir_all(parent).map_err(|error| Error::Model(error.to_string()))?;
+
+    let url = format!("https://huggingface.co/{REPOSITORY}/resolve/{REVISION}/{ARCHIVE}");
+    tracing::info!(url = %url, path = %destination.display(), "Downloading Phonon-2.5 model archive");
+    let response = ureq::get(&url)
+        .call()
+        .map_err(|error| Error::Model(format!("downloading {url}: {error}")))?;
+    let expected_length = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok());
+    let temporary = destination.with_extension(format!("zst.{}.part", std::process::id()));
+    let mut file =
+        std::fs::File::create(&temporary).map_err(|error| Error::Model(error.to_string()))?;
+    let mut reader = response.into_reader();
+    let mut checksum = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let (mut copied, mut reported) = (0u64, 0u64);
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| Error::Model(format!("downloading Phonon-2.5 archive: {error}")))?;
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count])
+            .map_err(|error| Error::Model(error.to_string()))?;
+        checksum.update(&buffer[..count]);
+        copied += count as u64;
+        if copied - reported >= 16 * 1024 * 1024 {
+            reported = copied;
+            tracing::info!(
+                downloaded_mib = copied / (1024 * 1024),
+                total_mib = expected_length.map(|size| size / (1024 * 1024)),
+                "Downloading Phonon-2.5 model archive"
+            );
+        }
+    }
+    file.flush()
+        .map_err(|error| Error::Model(error.to_string()))?;
+    drop(file);
+    if let Some(expected) = expected_length.filter(|expected| *expected != copied) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::Model(format!(
+            "incomplete Phonon-2.5 download: received {copied} bytes, expected {expected}"
+        )));
+    }
+    let actual_sha256 = checksum_hex(&checksum.finalize());
+    if actual_sha256 != EXPECTED_SHA256 {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::Model(format!(
+            "Phonon-2.5 archive checksum mismatch: expected {EXPECTED_SHA256}, got {actual_sha256}"
+        )));
+    }
+    std::fs::rename(&temporary, &destination)
+        .map_err(|error| Error::Model(format!("caching Phonon-2.5 archive: {error}")))?;
+    tracing::info!(bytes = copied, path = %destination.display(), "Phonon-2.5 model archive downloaded");
+    Ok(destination)
+}
+
+#[cfg(feature = "phonon-25")]
+fn sha256_file(path: &std::path::Path) -> Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|error| Error::Model(error.to_string()))?;
+    let mut checksum = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| Error::Model(error.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        checksum.update(&buffer[..count]);
+    }
+    Ok(checksum_hex(&checksum.finalize()))
+}
+
+#[cfg(feature = "phonon-25")]
+fn checksum_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
 impl Drop for TranscriptionSession {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
@@ -252,8 +419,9 @@ impl Drop for TranscriptionSession {
 impl TranscriptionClient {
     /// Starts a streaming utterance on a caller-named track.
     ///
-    /// A streaming engine slot is granted when no other stream is active. If the slot is busy,
-    /// this handle accumulates PCM and submits the completed utterance as a batch instead.
+    /// Whistle grants one incremental stream at a time. If the backend does not support
+    /// incremental updates or its stream slot is busy, this handle buffers PCM and submits a
+    /// complete batch when [`finish`](Self::finish) is called.
     pub fn begin_utterance(
         &self,
         track_id: impl Into<TrackId>,
@@ -284,11 +452,11 @@ impl TranscriptionClient {
         })
     }
 
-    /// Submits one complete interleaved audio buffer for batch transcription.
+    /// Submits one complete interleaved audio buffer for transcription.
     ///
-    /// The buffer is downmixed and resampled to Whistle's 16 kHz mono format. The request is
-    /// queued on the bounded worker channel and can block when the worker is busy; do not call
-    /// this method from a real-time audio callback.
+    /// The buffer is downmixed and resampled to 16 kHz mono. The request is queued on the
+    /// bounded worker channel and can block when the worker is busy; do not call this method
+    /// from a real-time audio callback.
     pub fn transcribe(
         &self,
         track_id: impl Into<TrackId>,
@@ -475,6 +643,18 @@ fn normalize_audio(audio: AudioBuffer<'_>) -> Result<Vec<f32>> {
 static NEXT_UTTERANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn run_actor(
+    engine: InferenceEngine,
+    commands: Receiver<Command>,
+    events: SyncSender<TranscriptionEvent>,
+) -> Result<()> {
+    match engine {
+        InferenceEngine::Whistle(whistle) => run_whistle_actor(whistle, commands, events),
+        #[cfg(feature = "phonon-25")]
+        InferenceEngine::Phonon(phonon) => run_phonon_actor(phonon, commands, events),
+    }
+}
+
+fn run_whistle_actor(
     whistle: Whistle,
     commands: Receiver<Command>,
     events: SyncSender<TranscriptionEvent>,
@@ -649,6 +829,93 @@ fn run_actor(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "phonon-25")]
+fn run_phonon_actor(
+    engine: phonon::engine::Engine,
+    commands: Receiver<Command>,
+    events: SyncSender<TranscriptionEvent>,
+) -> Result<()> {
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Flush(response) => {
+                let _ = response.send(());
+            }
+            Command::Shutdown => break,
+            Command::Start { response, .. } => {
+                let _ = response.send(false);
+            }
+            Command::Batch {
+                track_id,
+                start_seconds,
+                end_seconds,
+                pcm,
+            } => {
+                process_phonon_batch(&engine, track_id, start_seconds, end_seconds, &pcm, &events);
+            }
+            Command::Finish {
+                track_id,
+                start_seconds,
+                end_seconds,
+                pcm,
+                ..
+            } => {
+                process_phonon_batch(&engine, track_id, start_seconds, end_seconds, &pcm, &events);
+            }
+            Command::Push { .. } | Command::Abort { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "phonon-25")]
+fn process_phonon_batch(
+    engine: &phonon::engine::Engine,
+    track_id: TrackId,
+    start_seconds: f64,
+    end_seconds: f64,
+    pcm: &[f32],
+    events: &SyncSender<TranscriptionEvent>,
+) {
+    match engine.transcribe(pcm, MAX_UTTERANCE_SECONDS as f32) {
+        Ok(words) => {
+            let words: Vec<WordTiming> = words
+                .into_iter()
+                .map(|word| {
+                    let start = f64::from(word.start);
+                    let end = f64::from(word.end);
+                    WordTiming {
+                        word: word.word,
+                        utterance_start_seconds: start,
+                        utterance_end_seconds: end,
+                        media_start_seconds: start_seconds + start,
+                        media_end_seconds: start_seconds + end,
+                    }
+                })
+                .collect();
+            let text = words
+                .iter()
+                .map(|word| word.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = events.send(TranscriptionEvent::Final(TranscriptRecord {
+                track_id,
+                language: "und".into(),
+                media_start_seconds: start_seconds,
+                media_end_seconds: end_seconds,
+                completed_at_utc: Utc::now(),
+                text,
+                words,
+            }));
+        }
+        Err(error) => {
+            let _ = events.send(TranscriptionEvent::Error {
+                track_id,
+                message: error.to_string(),
+            });
+        }
+    }
 }
 
 fn audio_error(error: impl Display) -> Error {

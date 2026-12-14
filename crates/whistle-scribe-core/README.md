@@ -1,9 +1,12 @@
 # whistle-scribe-core
 
-Capture-independent local audio transcription using Cactus Whistle. Feed complete interleaved
-`f32` utterances or stream 16 kHz mono chunks, then consume typed partial and final transcript
-events. This crate does not select audio devices, install signal handlers, write recordings, or
-print output.
+Capture-independent local audio transcription. Feed complete interleaved `f32` utterances or
+stream 16 kHz mono chunks, then consume typed transcript events. Whistle is the default backend
+and supports interim updates. Phonon-2.5 runs utterance-at-a-time and emits a final event after
+`finish`. Enable the `phonon-25` feature and use
+`ModelSource::Phonon25DownloadIfMissing` or `ModelSource::Phonon25Local` to select Phonon-2.5;
+its Rust API runs complete utterances and emits final events without language metadata. This
+crate does not select audio devices, install signal handlers, write recordings, or print output.
 
 ## Basic use
 
@@ -38,7 +41,10 @@ session.shutdown()?;
 ```
 
 `ModelSource::DownloadIfMissing` explicitly opts into Cactus cache lookup and network download.
-Only one session can own the Whistle engine in a process. Submission and event queues are bounded;
+Phonon-2.5 uses the published `phonon-rs` runtime. Its model archive is pinned to a Hugging Face
+revision and verified against Fermion Research's SHA-256 manifest. The model weights are under
+CC BY 4.0; see the [Phonon-2.5 model card](https://huggingface.co/FermionResearch/Phonon-2.5).
+Only one selected model session can run in a process. Submission and event queues are bounded;
 drain events during long sessions, and submit audio from worker threads rather than real-time
 device callbacks. One utterance is limited to 30 seconds; split longer media into segments.
 

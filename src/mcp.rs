@@ -30,6 +30,8 @@ const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Configuration passed to the stdio MCP server from the command line.
 pub(crate) struct McpOptions {
     pub(crate) weights: Option<PathBuf>,
+    pub(crate) model: super::ModelChoice,
+    pub(crate) phonon_model: Option<PathBuf>,
     pub(crate) language: Option<Language>,
     pub(crate) capture_remote: bool,
     pub(crate) microphone_name: Option<String>,
@@ -344,12 +346,24 @@ fn start_recording(
         return Err("recording is already active".into());
     }
     if manager.is_none() {
-        let model_source = options
-            .weights
-            .clone()
-            .map_or(ModelSource::DownloadIfMissing, ModelSource::Local);
+        let model_source = match options.model {
+            super::ModelChoice::Whistle => options
+                .weights
+                .clone()
+                .map_or(ModelSource::DownloadIfMissing, ModelSource::Local),
+            super::ModelChoice::Phonon25 => options.phonon_model.clone().map_or(
+                ModelSource::Phonon25DownloadIfMissing,
+                ModelSource::Phonon25Local,
+            ),
+        };
         let mut session_config = SessionConfig::builder().model_source(model_source);
         if let Some(language) = options.language {
+            if options.model == super::ModelChoice::Phonon25 {
+                return Err(
+                    "--lang is not supported by Phonon-2.5 (it detects language automatically)"
+                        .into(),
+                );
+            }
             session_config = session_config.language(language);
         }
         let session_config = session_config
@@ -357,7 +371,7 @@ fn start_recording(
             .map_err(|error| format!("invalid transcription configuration: {error}"))?;
         *manager = Some(
             CaptureManager::new(session_config)
-                .map_err(|error| format!("could not load Whistle model: {error:#}"))?,
+                .map_err(|error| format!("could not load transcription model: {error:#}"))?,
         );
     }
 
