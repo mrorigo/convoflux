@@ -1,9 +1,9 @@
 use anyhow::{bail, Context, Result};
+use convoflux_core::TranscriptRecord;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use whistle_scribe_core::TranscriptRecord;
 
 #[derive(Default)]
 pub struct SubtitleExporter {

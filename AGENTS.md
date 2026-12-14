@@ -1,6 +1,6 @@
 # AGENTS.md — Development Guide for Antigravity
 
-This repository implements a deterministic, zero-virtual-driver macOS audio capture and local transcription pipeline in Rust using `cactus-rs` (Whistle 16.9 MB STT model).
+Convoflux implements macOS audio capture and local conversation transcription in Rust. It supports the Cactus Whistle backend and the Phonon-2.5 backend through the capture-independent `convoflux-core` crate.
 
 ## 1. Non-Negotiable Architectural Invariants
 
@@ -14,9 +14,9 @@ Agents modifying this codebase MUST preserve these four runtime invariants:
    - Always tear down in exact reverse creation order:
      `AudioDeviceStop` -> `AudioDeviceDestroyIOProcID` -> `AudioHardwareDestroyAggregateDevice` -> `AudioHardwareDestroyProcessTap` -> drop callback state box.
    - Reversing this sequence causes HAL zombie aggregate devices or `EXC_BAD_ACCESS` on exit.
-3. **Single `Whistle` Engine Instance Per Process (`crates/whistle-scribe-core/src/session.rs`):**
-   - `cactus-rs` enforces a single loaded `Whistle` model per OS process; calling `Whistle::builder(...).build()` a second time returns `Error::EngineBusy`.
-   - All transcription requests from `[LOCAL]` and `[REMOTE]` pipelines MUST serialize through the `TranscriptionSession` worker.
+3. **Single Selected Transcription Engine Per Process (`crates/convoflux-core/src/session.rs`):**
+   - All transcription requests from `[LOCAL]` and `[REMOTE]` pipelines MUST serialize through one `TranscriptionSession` worker, which owns the selected Whistle or Phonon-2.5 engine.
+   - When Whistle is selected, `cactus-rs` permits only one loaded `Whistle` model per OS process; a second `Whistle::builder(...).build()` returns `Error::EngineBusy`.
    - At most one `cactus_rs::whistle::Stream` is open at a time. If simultaneous crosstalk occurs on the secondary channel while a stream is active, `StreamFinish` automatically falls back to `whistle.transcribe(&full_pcm)` so zero audio is dropped.
 4. **macOS TCC Info.plist Section:**
    - `.cargo/config.toml` embeds `Info.plist` into `__TEXT,__info_plist`. Do not remove `NSAudioCaptureUsageDescription` or `NSMicrophoneUsageDescription`; without them, `AudioHardwareCreateProcessTap` succeeds silently (`OSStatus 0`) while delivering all-zero float buffers.
@@ -31,8 +31,8 @@ Agents modifying this codebase MUST preserve these four runtime invariants:
 | `src/tap.rs` | `objc2-core-audio` FFI wrapper for `CATapDescription` + private `AudioAggregateDevice` (`SystemAudioTap`). |
 | `src/capture.rs` | SPSC consumer thread used by the capture library: downmix, `rubato` resampling (native rate -> 16 kHz), optional WAV archiving, RMS + hangover VAD, and submission through the public session client. |
 | `src/lib.rs` | Public macOS capture library exports, including `CaptureManager`, `CaptureConfig`, and `CaptureInfo`. |
-| `crates/whistle-scribe-core/src/lib.rs` | Public capture-independent API, audio types, model configuration, transcript records, and events. |
-| `crates/whistle-scribe-core/src/session.rs` | Single process-wide Whistle worker, batch normalization, streaming utterance handles, and event delivery. |
+| `crates/convoflux-core/src/lib.rs` | Public capture-independent API, audio types, model configuration, transcript records, and events. |
+| `crates/convoflux-core/src/session.rs` | Single process-wide Whistle worker, batch normalization, streaming utterance handles, and event delivery. |
 
 ## 3. Build & Verification Commands
 
@@ -57,9 +57,9 @@ When continuing development in Antigravity, prioritize these modular extensions:
 2. **Bluetooth Device Hot-Swap Listener (`src/tap.rs` & `src/capture.rs`):**
    - Register `AudioObjectAddPropertyListener` on `kAudioHardwarePropertyDefaultOutputDevice` and `kAudioHardwarePropertyDefaultInputDevice`.
    - When AirPods connect or disconnect mid-call, gracefully rebuild `SystemAudioTap` and reinitialize `rubato::SincFixedIn` if the nominal sample rate changes (e.g., 48 kHz A2DP <-> 16 kHz HFP).
-3. **Keyword Biasing (`crates/whistle-scribe-core/src/session.rs`):**
+3. **Keyword Biasing (`crates/convoflux-core/src/session.rs`):**
    - Add keyword biasing through `cactus_rs::whistle::TranscribeOptions` to improve domain-specific term recognition. Language pinning is already available through `--lang` for `en`, `de`, `fr`, `es`, `it`, `nl`, and `pl`.
 4. **Silero / Neural VAD Upgrade (`src/capture.rs`):**
    - Replace fixed RMS threshold (`vad_rms_threshold`) with an adaptive noise-floor estimator or lightweight neural VAD so low-volume Bluetooth HFP mic frames do not clip word onsets.
-5. **Local Action Routing with `cactus_rs::needle::Needle` (`crates/whistle-scribe-core/src/session.rs`):**
+5. **Local Action Routing with `cactus_rs::needle::Needle` (`crates/convoflux-core/src/session.rs`):**
    - `Needle` and `Whistle` share the same in-process Cactus engine lock. Optionally pipe `[LOCAL]` voice commands (e.g., *"bookmark that"*, *"create action item"*) into `Needle` tool calls while preserving full call transcription.

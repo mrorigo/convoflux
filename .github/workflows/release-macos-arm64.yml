@@ -30,12 +30,12 @@ jobs:
         run: |
           set -euo pipefail
           release_dir="target/aarch64-apple-darwin/release"
-          stage_dir="dist/bt-whistle-scribe-macos-arm64"
+          stage_dir="dist/convoflux-macos-arm64"
           mkdir -p "$stage_dir"
-          cp "$release_dir/bt-whistle-scribe" "$stage_dir/"
+          cp "$release_dir/convoflux" "$stage_dir/"
           cp README.md "$stage_dir/"
-          tar -C dist -czf dist/bt-whistle-scribe-macos-arm64.tar.gz bt-whistle-scribe-macos-arm64
-          shasum -a 256 dist/bt-whistle-scribe-macos-arm64.tar.gz > dist/bt-whistle-scribe-macos-arm64.tar.gz.sha256
+          tar -C dist -czf dist/convoflux-macos-arm64.tar.gz convoflux-macos-arm64
+          shasum -a 256 dist/convoflux-macos-arm64.tar.gz > dist/convoflux-macos-arm64.tar.gz.sha256
 
       - name: Create GitHub release and upload assets
         env:
@@ -45,6 +45,6 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --generate-notes
           fi
           gh release upload "$GITHUB_REF_NAME" \
-            dist/bt-whistle-scribe-macos-arm64.tar.gz \
-            dist/bt-whistle-scribe-macos-arm64.tar.gz.sha256 \
+            dist/convoflux-macos-arm64.tar.gz \
+            dist/convoflux-macos-arm64.tar.gz.sha256 \
             --clobber

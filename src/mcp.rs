@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use convoflux_core::{Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent};
 use rmcp::{
     handler::server::{tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
@@ -16,11 +17,8 @@ use std::{
     thread,
     time::Duration,
 };
-use whistle_scribe_core::{
-    Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent,
-};
 
-use bt_whistle_scribe::{CaptureConfig, CaptureInfo, CaptureManager};
+use convoflux::{CaptureConfig, CaptureInfo, CaptureManager};
 
 const EVENT_RETENTION: usize = 10_000;
 const DEFAULT_PAGE_SIZE: usize = 100;
@@ -182,7 +180,7 @@ impl ServerHandler for McpService {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
-                "bt-whistle-scribe",
+                "convoflux",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(

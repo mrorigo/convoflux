@@ -1,4 +1,4 @@
-# whistle-scribe-core
+# convoflux-core
 
 Capture-independent local audio transcription. Feed complete interleaved `f32` utterances or
 stream 16 kHz mono chunks, then consume typed transcript events. Whistle is the default backend
@@ -13,7 +13,7 @@ crate does not select audio devices, install signal handlers, write recordings, 
 ```rust,no_run
 use std::path::PathBuf;
 use std::time::Duration;
-use whistle_scribe_core::{
+use convoflux_core::{
     AudioBuffer, AudioFormat, ModelSource, SessionConfig, TranscriptionEvent,
     TranscriptionSession,
 };
@@ -37,7 +37,7 @@ while let Some(event) = session.recv_event_timeout(Duration::from_millis(100))? 
     }
 }
 session.shutdown()?;
-# Ok::<(), whistle_scribe_core::Error>(())
+# Ok::<(), convoflux_core::Error>(())
 ```
 
 `ModelSource::DownloadIfMissing` explicitly opts into Cactus cache lookup and network download.

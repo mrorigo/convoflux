@@ -125,7 +125,7 @@ impl TranscriptionSession {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
         let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CAPACITY);
         let worker = thread::Builder::new()
-            .name("whistle-scribe-inference".into())
+            .name("convoflux-inference".into())
             .spawn(move || run_actor(engine, command_rx, event_tx))
             .map_err(|error| Error::Thread(error.to_string()))?;
 

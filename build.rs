@@ -16,7 +16,7 @@ fn main() {
             info_plist.display()
         );
         println!(
-            "cargo:rustc-link-arg-bin=bt-whistle-scribe=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            "cargo:rustc-link-arg-bin=convoflux=-Wl,-sectcreate,__TEXT,__info_plist,{}",
             info_plist.display()
         );
     }

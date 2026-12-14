@@ -1,7 +1,7 @@
-use std::path::PathBuf;
-use whistle_scribe_core::{
+use convoflux_core::{
     AudioBuffer, AudioFormat, Error, Language, ModelSource, SessionConfig, TranscriptionEvent,
 };
+use std::path::PathBuf;
 
 #[test]
 fn constructs_a_local_model_session_configuration_without_loading_the_model() {

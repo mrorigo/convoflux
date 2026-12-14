@@ -1,17 +1,17 @@
 [package]
-name = "bt-whistle-scribe"
-version = "0.1.2"
+name = "convoflux"
+version = "0.1.3"
 edition = "2021"
-description = "Dual-stream macOS Bluetooth audio tap & real-time attributed transcription using cactus-rs (Whistle)"
+description = "Local live conversation transcription for agents with Whistle and Phonon-2.5 backends"
 build = "build.rs"
 
 [workspace]
-members = ["crates/whistle-scribe-core"]
+members = ["crates/convoflux-core"]
 resolver = "2"
 
 [dependencies]
 anyhow = "1.0"
-whistle-scribe-core = { path = "crates/whistle-scribe-core", features = ["phonon-25"] }
+convoflux-core = { path = "crates/convoflux-core", features = ["phonon-25"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"

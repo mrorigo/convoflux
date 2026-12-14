@@ -1,4 +1,5 @@
 use anyhow::{ensure, Context, Result};
+use convoflux_core::{TranscriptionClient, UtteranceStream, MAX_UTTERANCE_SECONDS, SAMPLE_RATE};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rtrb::Consumer;
 use rubato::{
@@ -11,9 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use whistle_scribe_core::{
-    TranscriptionClient, UtteranceStream, MAX_UTTERANCE_SECONDS, SAMPLE_RATE,
-};
 
 /// Minimum speech duration (250 ms) to filter transient clicks/pops.
 const MIN_UTTERANCE_SAMPLES: usize = SAMPLE_RATE as usize / 4;

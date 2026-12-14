@@ -1,8 +1,8 @@
 [package]
-name = "whistle-scribe-core"
-version = "0.1.2"
+name = "convoflux-core"
+version = "0.1.3"
 edition = "2021"
-description = "Capture-independent local audio transcription with Whistle or Phonon-2.5"
+description = "Capture-independent live conversation transcription with Whistle or Phonon-2.5"
 readme = "README.md"
 keywords = ["audio", "transcription", "speech-recognition", "local"]
 categories = ["multimedia::audio"]

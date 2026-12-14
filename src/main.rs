@@ -2,20 +2,18 @@ mod mcp;
 mod subtitles;
 
 use anyhow::Result;
-use bt_whistle_scribe::{CaptureConfig, CaptureManager};
 use clap::{Parser, ValueEnum};
+use convoflux::{CaptureConfig, CaptureManager};
+use convoflux_core::{Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use subtitles::SubtitleExporter;
-use whistle_scribe_core::{
-    Language, ModelSource, SessionConfig, TranscriptRecord, TranscriptionEvent,
-};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "bt-whistle-scribe",
-    about = "Tap macOS Bluetooth/System audio streams and transcribe locally with Whistle or Phonon-2.5"
+    name = "convoflux",
+    about = "Keep your agent in the loop with local live conversation transcription"
 )]
 struct Cli {
     /// Optional local path to whistle.cact weights (defaults to Weights::fetch() auto-download & cache)

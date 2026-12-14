@@ -11,7 +11,7 @@
 //! ```no_run
 //! use std::path::PathBuf;
 //! use std::time::Duration;
-//! use whistle_scribe_core::{
+//! use convoflux_core::{
 //!     AudioBuffer, AudioFormat, ModelSource, SessionConfig, TranscriptionEvent,
 //!     TranscriptionSession,
 //! };
@@ -32,7 +32,7 @@
 //!     }
 //! }
 //! session.shutdown()?;
-//! # Ok::<(), whistle_scribe_core::Error>(())
+//! # Ok::<(), convoflux_core::Error>(())
 //! ```
 
 mod session;
@@ -231,7 +231,7 @@ pub struct AudioFormat {
 }
 
 impl AudioFormat {
-/// Creates a format after checking the supported input rate and channel limits.
+    /// Creates a format after checking the supported input rate and channel limits.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self> {
         if !(8_000..=192_000).contains(&sample_rate) || !(1..=8).contains(&channels) {
             return Err(Error::InvalidAudio(

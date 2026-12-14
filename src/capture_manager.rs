@@ -1,6 +1,7 @@
 use crate::capture::{run_capture_pipeline, StreamPipelineConfig};
 use crate::tap::SystemAudioTap;
 use anyhow::{ensure, Context, Result};
+use convoflux_core::{SessionConfig, TranscriptionEvent, TranscriptionSession};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::RingBuffer;
 use std::collections::VecDeque;
@@ -10,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use whistle_scribe_core::{SessionConfig, TranscriptionEvent, TranscriptionSession};
 
 const REMOTE_RING_SAMPLES: usize = 48_000 * 4 * 2;
 const LOCAL_RING_SAMPLES: usize = 48_000 * 4;
