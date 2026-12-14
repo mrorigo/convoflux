@@ -17,6 +17,9 @@ Use an Apple Silicon Mac running macOS 14.2 or later. Rust and Cargo are not req
 ```sh
 curl -L -o convoflux-macos-arm64.tar.gz \
   https://github.com/mrorigo/convoflux/releases/latest/download/convoflux-macos-arm64.tar.gz
+curl -L -o convoflux-macos-arm64.tar.gz.sha256 \
+  https://github.com/mrorigo/convoflux/releases/latest/download/convoflux-macos-arm64.tar.gz.sha256
+shasum -a 256 -c convoflux-macos-arm64.tar.gz.sha256
 tar -xzf convoflux-macos-arm64.tar.gz
 cd convoflux-macos-arm64
 ```

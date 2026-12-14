@@ -35,7 +35,7 @@ jobs:
           cp "$release_dir/convoflux" "$stage_dir/"
           cp README.md "$stage_dir/"
           tar -C dist -czf dist/convoflux-macos-arm64.tar.gz convoflux-macos-arm64
-          shasum -a 256 dist/convoflux-macos-arm64.tar.gz > dist/convoflux-macos-arm64.tar.gz.sha256
+          (cd dist && shasum -a 256 convoflux-macos-arm64.tar.gz > convoflux-macos-arm64.tar.gz.sha256)
 
       - name: Create GitHub release and upload assets
         env:
